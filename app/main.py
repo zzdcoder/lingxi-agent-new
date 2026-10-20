@@ -62,6 +62,7 @@ try:
         sample_rate=settings.langfuse_sample_rate,
         capture_io=settings.langfuse_capture_io,
         mask_enabled=settings.langfuse_mask_enabled,
+        mask_max_chars=settings.langfuse_mask_max_chars,
         flush_at=settings.langfuse_flush_at,
         flush_interval=settings.langfuse_flush_interval,
         timeout=settings.langfuse_timeout,

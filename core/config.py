@@ -179,6 +179,24 @@ class Settings(BaseSettings):
                                                    # 无法让写操作单独全采 → 宁可全采，等量真压垮 ClickHouse 再降
     langfuse_capture_io: bool = True               # 是否上报输入输出正文。False 时由 mask 整体置空（应急开关）
     langfuse_mask_enabled: bool = True             # 导出期脱敏开关（**生产必须 True**）。见 agent/observability_mask.py
+    langfuse_mask_max_chars: int = 8000            # 单个 span 属性的截断上限（mask 的最后一道防线）。
+                                                   # ⚠️ 调这个值必须同时满足：> langfuse_retrieval_capture_budget，
+                                                   # 否则检索明文会在上报途中被腰斩成非法 JSON。
+                                                   # 为什么是 8000 而不是 4000：中文在 OTel 属性里会被转义成
+                                                   # `\uXXXX`（1 字 → 6 字符，膨胀 4~6 倍），4000 只够装约
+                                                   # 600 个汉字，检索各层的明文预览会被截得没法看。
+
+    # ---- 检索链路分层明文上报（关键词/语义/RRF/重排，各层独立开关与配额）----
+    # 为什么单独一套配额：检索是唯一会**成批携带原文**的环节（单次 50+50 候选），
+    # 若沿用全局抓取策略，一条 query 就可能上千条文档正文，既撑爆 ClickHouse，
+    # 也会让 mask 的单属性截断把 JSON 截成非法结构。故按「篇数 × 单篇字数 × 总预算」三重限流。
+    langfuse_retrieval_capture: bool = True        # 检索各层明文上报总开关（关闭后只留条数与耗时）
+    langfuse_retrieval_capture_docs: int = 6       # 每层最多上报几篇（按该层排名取前 N，其余仅计数）
+    langfuse_retrieval_capture_chars: int = 240    # 单篇正文上报字符数上限（够判断相关性，不是全文镜像）
+    langfuse_retrieval_capture_budget: int = 7000  # 单个属性的**总**上限，按**转义后**长度计（中文 ×6）。
+                                                   # ⚠️ 必须 < langfuse_mask_max_chars，否则超长 JSON 会被
+                                                   # mask 硬截断成 `Invalid \uXXXX escape` 的坏数据。
+                                                   # 7000 约合 1100 个汉字，够放 4~5 篇 240 字预览。
     langfuse_media_upload: bool = False            # 是否允许 SDK 检测并上传媒体文件。**默认关闭**：
                                                    # SDK 默认值是开启，而本仓处理 PDF/图片上传，
                                                    # 开启会把文件本体送去 Langfuse —— 我们不需要，且是数据外泄面

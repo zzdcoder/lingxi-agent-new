@@ -544,6 +544,7 @@ def init_langfuse(
     sample_rate: float = 1.0,
     capture_io: bool = True,
     mask_enabled: bool = True,
+    mask_max_chars: int = 8000,
     flush_at: Optional[int] = None,
     flush_interval: Optional[float] = None,
     timeout: float = 5.0,
@@ -633,7 +634,9 @@ def init_langfuse(
                 try:
                     from agent.observability_mask import build_mask_otel_spans
 
-                    kwargs["mask_otel_spans"] = build_mask_otel_spans(capture_io=capture_io)
+                    kwargs["mask_otel_spans"] = build_mask_otel_spans(
+                        capture_io=capture_io, max_chars=mask_max_chars
+                    )
                 except Exception as e:
                     logger.error(
                         f"[观测] ⚠️ 脱敏钩子构造失败，本次 Langfuse 追踪将**不做脱敏**，"
@@ -836,12 +839,17 @@ def request_span(
 def mark_current_span(
     *,
     metadata: Optional[Dict[str, Any]] = None,
+    input: Optional[Any] = None,
     output: Optional[Any] = None,
     level: Optional[str] = None,
     status_message: Optional[str] = None,
 ) -> bool:
     """
-    给**当前活跃 span** 补写元数据（如缓存命中标记）。
+    给**当前活跃 span** 补写输入/输出/元数据（如检索各层的明文、缓存命中标记）。
+
+    为什么不用 `@observe` 的自动采集而要手工写：检索类函数返回的是
+    `List[Document]`（含全文），自动采集无法做「篇数 × 字数 × 总预算」的限流，
+    一条 query 就可能上报上千条正文。手工写可以精确控制payload 形状与体积。
 
     ⚠️ 方法名是 `update_current_span` 而**不是** `update_current_observation`
     —— 后者是 v3 时代的名字，v5 已不存在（源码级核对 5.0.1 客户端方法表）。
@@ -854,6 +862,8 @@ def mark_current_span(
         kwargs: Dict[str, Any] = {}
         if metadata:
             kwargs["metadata"] = metadata
+        if input is not None:
+            kwargs["input"] = input
         if output is not None:
             kwargs["output"] = output
         if level:

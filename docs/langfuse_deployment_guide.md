@@ -282,6 +282,37 @@ cd D:/lingxi-agent
 若 `/health?detailed` 显示 `components.langfuse.status == "degraded"` 且原因是  
 「脱敏已关闭」，说明有人把 `LANGFUSE_MASK_ENABLED` 设成了 false —— 请复核是否真的有意为之。
 
+### §4.4 检索链路明文上报与配额（调参必读）
+
+混合检索的四个阶段（关键词 / 语义 / RRF / 重排）会上报**明文入参与出参**，
+由三个配置控制配额：
+
+| 配置 | 默认 | 含义 |
+|---|---|---|
+| `LANGFUSE_RETRIEVAL_CAPTURE` | `true` | 总开关；关掉后各层只留条数与耗时 |
+| `LANGFUSE_RETRIEVAL_CAPTURE_DOCS` | `6` | 每层最多附带几篇正文（按该层排名取前 N） |
+| `LANGFUSE_RETRIEVAL_CAPTURE_CHARS` | `240` | 单篇正文最多多少字 |
+| `LANGFUSE_RETRIEVAL_CAPTURE_BUDGET` | `7000` | 单个属性的总上限 |
+| `LANGFUSE_MASK_MAX_CHARS` | `8000` | mask 对单个属性的硬截断上限 |
+
+#### ⚠️ 两条硬约束（破坏任一条 → Langfuse 里显示成坏 JSON）
+
+**① `BUDGET` 必须**小于** `MASK_MAX_CHARS`。**
+预算用完后会逐条丢弃文档；但若预算超过 mask 上限，mask 会直接**按字符硬切**，
+把 JSON 切成 `Invalid \uXXXX escape` —— 在 UI 上表现为打不开的坏数据，
+而不是「少了几条」。实测踩过：预算按 3500 设、mask 4000，仍被腰斩。
+
+**② 预算按「转义后」长度计，不是可见字数。**
+OTel 属性最终以 `\uXXXX` 形式上报，**一个中文字符占 6 个字符**，膨胀 4~6 倍。
+所以 3500 的预算实际只装得下约 580 个汉字 —— 这就是为什么默认给到 7000。
+
+> 换算参考：`7000 / 6 ≈ 1100 汉字`，即约 4~5 篇 240 字的正文预览。
+> 想让预览更长就同步上调两个值（例如 `BUDGET=12000` + `MASK_MAX_CHARS=14000`），
+> **但必须保持 ①**。上调代价是 ClickHouse 存储与导出带宽。
+
+回归验证：`python scripts/smoke_retrieval_observability.py`
+（离线部分断言配额；在线部分会真实投递后查回核对五层明文）。
+
 ---
 
 ## §5 故障排查

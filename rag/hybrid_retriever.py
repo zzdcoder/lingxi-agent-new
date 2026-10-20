@@ -25,9 +25,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from langchain_core.documents import Document
 from langchain_qdrant import QdrantVectorStore
@@ -36,8 +37,9 @@ from qdrant_client import QdrantClient
 # §31：不再直接依赖 langsmith.traceable —— 改用观测层的 traced() 装饰器。
 # 理由：本模块的装饰器在 **import 期**执行，直接 import langfuse 会让
 # 「未安装 langfuse」的环境在 import 阶段就失败，从而**整个检索链路不可用**。
-# `traced` 内部对两条链路各自做了可选导入兜底（详见其 docstring）。
-from agent.observability import traced
+# `traced` 内部对未安装 langfuse 的情形做了兜底（退化为原函数直通）。
+from agent.observability import mark_current_span, traced
+from core.config import settings
 from qdrant_client.http.models import Filter
 from qdrant_client.models import SparseVector
 
@@ -87,6 +89,277 @@ def _compute_doc_id(doc: Document, key: str = "chunk_id") -> str:
         return str(doc.metadata[key])
     # MD5 生成 32 位十六进制字符串，足够唯一且长度固定
     return hashlib.md5(doc.page_content.encode("utf-8")).hexdigest()
+
+
+# =============================================================================
+# 观测辅助：检索各层明文的限流序列化
+# =============================================================================
+#
+# 为什么不能直接用 `@observe` 的自动采集：
+#   本层函数返回/接收的是 `List[Document]`（含**全文**），而单次检索的候选量是
+#   稀疏 50 + 稠密 50。若自动采集，一条 query 就可能上报上百篇完整文档，
+#   既撑爆 ClickHouse，也会触发 mask 的单属性截断（默认 4000 字符），
+#   **把 JSON 截断成非法结构**，在 Langfuse 里显示为坏数据。
+#
+# 因此在代码侧主动按「篇数 × 单篇字数 × 总预算」三重限流，
+# 并保证序列化结果一定小于 mask 的上限 —— 让 mask 只需做脱敏，不必做截断。
+
+
+def _preview(text: str, limit: int) -> str:
+    """压平换行并截断，避免多行正文把 trace 瀑布图撑开、也便于肉眼扫读。"""
+    flat = " ".join(str(text or "").split())
+    if limit > 0 and len(flat) > limit:
+        return flat[:limit] + "…"
+    return flat
+
+
+def _fit_budget(payload: Dict[str, Any], budget: int) -> Dict[str, Any]:
+    """
+    把 payload 序列化后压到 budget 字符以内（逐条丢弃**任意嵌套层级**的 docs 尾部）。
+
+    为什么必须递归：RRF 融合的入参是 `{"sparse": {...}, "vector": {...}}` 这种
+    两层嵌套，两个子列表各自都能满足预算，合起来却会超 —— 只处理顶层 `docs`
+    的版本对此无效，会让 payload 越过 mask 的上限被硬截断成非法 JSON。
+
+    ⚠️ **必须用 `json.dumps(payload)`（ensure_ascii 默认 True）量长度，不能用
+    `ensure_ascii=False`** —— 这是实测踩出来的：
+    OTel 属性最终以**转义后的 JSON 文本**上报，一个中文字符会变成 `\\uXXXX`
+    六个字符，长度膨胀 4~6 倍。按不转义的长度算（中文按 1 算）会严重低估，
+    结果就是 payload 在 mask 的 4000 字符处被腰斩 → Langfuse 里显示成
+    `Invalid \\uXXXX escape` 的坏 JSON。故预算必须以**转义后**的长度为准。
+    """
+    def _collect(node: Any, out: List[Tuple[Dict[str, Any], List[Any]]], depth: int = 0) -> None:
+        if depth > 3 or not isinstance(node, dict):
+            return
+        for key, value in node.items():
+            if key == "docs" and isinstance(value, list):
+                out.append((node, value))
+            elif isinstance(value, dict):
+                _collect(value, out, depth + 1)
+
+    entries: List[Tuple[Dict[str, Any], List[Any]]] = []
+    _collect(payload, entries)
+
+    # 上限 500 次：正常 payload 只有几十条，纯粹防死循环
+    for _ in range(500):
+        # ensure_ascii=True（默认）→ 按转义后的长度量，与 OTel 上报形态一致
+        if len(json.dumps(payload)) <= budget:
+            break
+        # 每次从「当前最长的那个 docs 列表」末尾丢一条，尽量均衡地削减
+        target = max(entries, key=lambda item: len(item[1]), default=None)
+        if target is None or not target[1]:
+            break
+        target[1].pop()
+
+    # 回填计数：`count` 始终是完整数量（诊断召回率用），`shown` 是实际附带的条数
+    for node, docs in entries:
+        node["shown"] = len(docs)
+        node["truncated"] = len(docs) < node.get("count", 0)
+
+    return payload
+
+
+def _trace_docs_payload(
+    docs: Sequence[Document],
+    *,
+    scores: Optional[Sequence[Optional[float]]] = None,
+    budget: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    把文档列表渲染成「可读且定量」的上报结构。
+
+    返回形如：
+        {"count": 50, "shown": 8, "truncated": true,
+         "docs": [{"rank": 1, "id": "a1b2...", "score": 0.8734, "text": "..."}]}
+
+    `count` 是**完整**召回数（诊断召回率用），`shown` 是实际附带正文的条数。
+    返回 `count` 而不仅是截断后的列表，是为了避免「以为只召回了 8 条」的误判。
+    """
+    limit = settings.langfuse_retrieval_capture_docs
+    per_doc_chars = settings.langfuse_retrieval_capture_chars
+    budget = settings.langfuse_retrieval_capture_budget if budget is None else budget
+
+    items: List[Dict[str, Any]] = []
+    for rank, doc in enumerate(docs, start=1):
+        if limit > 0 and rank > limit:
+            break
+        item: Dict[str, Any] = {
+            "rank": rank,
+            # 只留前 16 位：完整 chunk_id 无信息增量，却显著占预算
+            "id": _compute_doc_id(doc, "chunk_id")[:16],
+            "text": _preview(doc.page_content, per_doc_chars),
+        }
+        if scores is not None and rank - 1 < len(scores):
+            raw = scores[rank - 1]
+            if raw is not None:
+                try:
+                    item["score"] = round(float(raw), 4)
+                except (TypeError, ValueError):
+                    pass
+        items.append(item)
+
+    return _fit_budget(
+        {
+            "count": len(docs),
+            "shown": len(items),
+            "truncated": len(items) < len(docs),
+            "docs": items,
+        },
+        budget,
+    )
+
+
+def _stage_input(
+    *, stage: str, query: Optional[str] = None, **extra: Any
+) -> Dict[str, Any]:
+    """构造某一层的 input 载荷（统一带上 stage 名，便于在 trace 里对齐代码）。"""
+    payload: Dict[str, Any] = {"stage": stage}
+    if query is not None:
+        payload["query"] = query
+    payload.update(extra)
+    return payload
+
+
+def _attr_budget() -> int:
+    """
+    单个属性的可用预算。
+
+    为什么入参和出参**不各占一半**：`langfuse.observation.input` 与
+    `.output` 是**两个独立的 span 属性**，mask 也是按属性逐个限流的，
+    所以两者各自都能用满整份预算 —— 对半分会白白浪费一半可读性。
+    只有「一个属性里塞两路并列结构」（如 RRF 入参）时才需要在内部平分。
+    """
+    return max(800, settings.langfuse_retrieval_capture_budget)
+
+
+def _annotate_rrf(
+    sparse_results: Sequence[Document],
+    vector_results: Sequence[Document],
+    fused: Sequence[Tuple[str, Dict[str, Any]]],
+    *,
+    rrf_k: int,
+    weights: Dict[str, float],
+) -> None:
+    """
+    上报 RRF 融合的明文入参与出参。
+
+    入参保留两路**各自**的排名列表，而不是混成一个池：融合质量的典型故障是
+    「某一路整体偏移」（例如稀疏路因分词问题全部召回无关结果），混池后
+    就看不出该归咎于哪一路。
+
+    出参带 `rrf_score` 与 `sources`，可直接回答两个调优期最常问的问题：
+        - 这篇是靠哪几路共同推上来的？（sources 含 sparse/vector 一项还是两项）
+        - 分数是否拉开差距？（若 top1 与 top8 的 rrf_score 几乎相同，说明两路排序高度一致，融合没起作用）
+    """
+    meta = {
+        "retrieval.stage": "rrf_fusion",
+        "retrieval.input_sparse": len(sparse_results),
+        "retrieval.input_vector": len(vector_results),
+        "retrieval.fused": len(fused),
+    }
+    if not settings.langfuse_retrieval_capture:
+        mark_current_span(metadata=meta)
+        return
+
+    limit = settings.langfuse_retrieval_capture_docs
+    chars = settings.langfuse_retrieval_capture_chars
+    budget = settings.langfuse_retrieval_capture_budget
+    # 入参属性里是**两路并列**，需在同一个属性预算内平分（这一点与 rerank 不同：
+    # rerank 的入参/出参是两个独立属性，可各用满预算）。
+    share = max(800, budget // 2)
+
+    items: List[Dict[str, Any]] = []
+    for rank, (doc_id, info) in enumerate(fused, start=1):
+        if limit > 0 and rank > limit:
+            break
+        items.append(
+            {
+                "rank": rank,
+                "id": str(doc_id)[:16],
+                "rrf_score": round(float(info["score"]), 6),
+                "sources": sorted(info.get("sources") or []),
+                "text": _preview(info["doc"].page_content, chars),
+            }
+        )
+
+    payload_in = _stage_input(
+        stage="rrf_fusion",
+        rrf_k=rrf_k,
+        weights=weights,
+        sparse=_trace_docs_payload(sparse_results, budget=share),
+        vector=_trace_docs_payload(vector_results, budget=share),
+    )
+    payload_out = _fit_budget(
+        {
+            "count": len(fused),
+            "shown": len(items),
+            "truncated": len(items) < len(fused),
+            "docs": items,
+        },
+        budget,
+    )
+    mark_current_span(
+        input=_fit_budget(payload_in, budget),
+        output=payload_out,
+        metadata=meta,
+    )
+
+
+def _annotate_rerank(
+    query: str, documents: Sequence[Document], ranked: Sequence[Tuple[Document, float]]
+) -> None:
+    """
+    上报 Cross-Encoder 重排的明文入参与出参（出参含重排分数）。
+
+    为什么必须单独留存分数：`rerank()` 的返回值是 `List[Document]`，
+    **分数在返回时被丢弃**。若观测也只记文档，「重排是否真的起了作用」
+    （例如分数全挤在 0.01~0.02、或 top1 与 top5 无区分度）就完全无从判断。
+    """
+    meta = {"retrieval.stage": "rerank", "retrieval.candidates": len(documents)}
+    if not settings.langfuse_retrieval_capture:
+        mark_current_span(metadata=meta)
+        return
+    budget = _attr_budget()
+    mark_current_span(
+        input=_stage_input(
+            stage="rerank",
+            query=query,
+            candidates=_trace_docs_payload(documents, budget=budget),
+        ),
+        output=_trace_docs_payload(
+            [doc for doc, _ in ranked],
+            scores=[score for _, score in ranked],
+            budget=budget,
+        ),
+        metadata=meta,
+    )
+
+
+def _annotate_final(
+    query: str, docs: Sequence[Document], *, top_k: int, reranked: bool
+) -> None:
+    """
+    在父 span（`retrieval.hybrid_retrieve*`）上记录**最终**结果。
+
+    用途：把「最终给到下游的上下文」与各中间层放在同一条瀑布里逐级对照，
+    一眼能看出结果是在哪一层被改写的（融合重排、截断、还是本来就没召回）。
+    """
+    meta = {
+        "retrieval.stage": "hybrid_retrieve",
+        "retrieval.count": len(docs),
+        "retrieval.top_k": top_k,
+        "retrieval.reranked": reranked,
+    }
+    if not settings.langfuse_retrieval_capture:
+        mark_current_span(metadata=meta)
+        return
+    mark_current_span(
+        input=_stage_input(
+            stage="hybrid_retrieve", query=query, top_k=top_k, reranked=reranked
+        ),
+        output=_trace_docs_payload(docs),
+        metadata=meta,
+    )
 
 
 # =============================================================================
@@ -177,7 +450,9 @@ class CrossEncoderReranker:
         "rerank.cross_encoder",
         as_type="span",
         tags=["rerank", "cross-encoder"],
-        capture_input=False,   # documents 含全文，禁采入参
+        # 关掉自动采集：documents 含全文且最多可达 rerank_top_k(30) 条，
+        # 交给下面的 _trace_docs_payload 做定量截取。
+        capture_input=False,
         capture_output=False,
     )
     def rerank(
@@ -235,6 +510,11 @@ class CrossEncoderReranker:
         for idx, (doc, score) in enumerate(scored[:5], 1):
             preview = doc.page_content[:60].replace("\n", " ")
             logger.debug(f"  [重排结果 {idx}] score={score:.4f}, text={preview}...")
+
+        # §31：上报重排的明文入参/出参。
+        # 出参带 cross-encoder 分数 —— 这是判断「重排到底有没有起作用」的唯一依据，
+        # 而该分数在返回值里是被丢弃的（返回 List[Document]），故必须在观测里单独留存。
+        _annotate_rerank(query, documents, scored[:top_k])
 
         return [doc for doc, _ in scored[:top_k]]
 
@@ -326,6 +606,12 @@ class HybridRetriever:
     # 稀疏向量（关键词）检索
     # -------------------------------------------------------------------------
 
+    @traced(
+        "retrieval.keyword_sparse",
+        as_type="retriever",
+        capture_input=False,
+        capture_output=False,
+    )
     def _sparse_retrieve(
         self,
         query: str,
@@ -372,6 +658,9 @@ class HybridRetriever:
         )
 
         docs = []
+        # 同时收集稀疏路得分：Qdrant 稀疏检索的 score 是有意义的（关键词匹配强度），
+        # 但原实现直接丢弃 → 观测里无法判断「某篇是靠关键词命中还是靠语义命中」。
+        scores: List[Optional[float]] = []
         for point in response.points:
             payload = point.payload or {}
             page_content = payload.get("page_content", "")
@@ -379,10 +668,89 @@ class HybridRetriever:
             # payload 除 page_content 外整体作为 metadata（含嵌套 metadata 字段）
             metadata = {k: v for k, v in payload.items() if k != "page_content"}
             docs.append(Document(page_content=page_content, metadata=metadata))
+            scores.append(getattr(point, "score", None))
 
         logger.info(
             f"稀疏向量召回完成，查询='{query[:50]}...', 召回 {len(docs)} 个"
         )
+
+        # §31：上报关键词路的明文入参/出参（入参=用户原始 query，出参=召回文档正文+分数）
+        meta = {"retrieval.stage": "keyword_sparse", "retrieval.count": len(docs)}
+        if settings.langfuse_retrieval_capture:
+            mark_current_span(
+                input=_stage_input(
+                    stage="keyword_sparse", query=query, top_k=top_k, route="qdrant-sparse"
+                ),
+                output=_trace_docs_payload(docs, scores=scores),
+                metadata=meta,
+            )
+        else:
+            mark_current_span(input=_stage_input(stage="keyword_sparse", query=query), metadata=meta)
+
+        return docs
+
+    @traced(
+        "retrieval.semantic_dense",
+        as_type="retriever",
+        capture_input=False,
+        capture_output=False,
+    )
+    def _dense_retrieve(
+        self,
+        query: str,
+        top_k: int = DEFAULT_VECTOR_TOPK,
+        filter_obj: Optional[Filter] = None,
+        precomputed_embedding: Optional[List[float]] = None,
+    ) -> List[Document]:
+        """
+        使用 Qdrant 稠密向量执行语义召回。
+
+        §31 改造两点：
+
+        ① **抽成独立方法并单独开 span**。原先这段内联在 `retrieve` / `aretrieve`
+           的方法体里，观测上「语义路」是隐形的 —— 只能看到父 span 的总耗时，
+           无法区分「语义路慢」还是「关键词路慢」。
+
+        ② **改用 `similarity_search_with_score*`**。底层是完全相同的一次查询
+           （后者正是前者的内部实现），只是把 Qdrant 的余弦相似度一并取出用于观测。
+           返回值仍是 `List[Document]`，调用方零改动。
+
+        :param precomputed_embedding: 预计算查询向量；为 None 时按 query 现场编码
+        """
+        if precomputed_embedding is not None:
+            pairs = self._vectorstore.similarity_search_with_score_by_vector(
+                precomputed_embedding, k=top_k, filter=filter_obj
+            )
+        else:
+            pairs = self._vectorstore.similarity_search_with_score(
+                query, k=top_k, filter=filter_obj
+            )
+
+        docs = [doc for doc, _ in pairs]
+        scores = [score for _, score in pairs]
+
+        # §31：上报语义路的明文入参/出参（入参=用户原始 query，出参=召回文档正文+相似度）
+        meta = {"retrieval.stage": "semantic_dense", "retrieval.count": len(docs)}
+        if settings.langfuse_retrieval_capture:
+            mark_current_span(
+                input=_stage_input(
+                    stage="semantic_dense",
+                    query=query,
+                    top_k=top_k,
+                    route="qdrant-dense",
+                    # 用预计算向量还是现场编码，直接决定这段耗时该归因到 embedding 还是 Qdrant
+                    embedding_source=(
+                        "precomputed" if precomputed_embedding is not None else "on_the_fly"
+                    ),
+                ),
+                output=_trace_docs_payload(docs, scores=scores),
+                metadata=meta,
+            )
+        else:
+            mark_current_span(
+                input=_stage_input(stage="semantic_dense", query=query), metadata=meta
+            )
+
         return docs
 
     # -------------------------------------------------------------------------
@@ -439,14 +807,10 @@ class HybridRetriever:
             query, top_k=sparse_top_k, filter_obj=filter_obj,
             precomputed_sparse=precomputed_sparse,
         )
-        if precomputed_embedding is not None:
-            vector_results = self._vectorstore.similarity_search_by_vector(
-                precomputed_embedding, k=vector_top_k, filter=filter_obj
-            )
-        else:
-            vector_results = self._vectorstore.similarity_search(
-                query, k=vector_top_k, filter=filter_obj
-            )
+        vector_results = self._dense_retrieve(
+            query, top_k=vector_top_k, filter_obj=filter_obj,
+            precomputed_embedding=precomputed_embedding,
+        )
 
         logger.info(
             f"两路召回完成: Sparse={len(sparse_results)}, Vector={len(vector_results)}"
@@ -482,6 +846,11 @@ class HybridRetriever:
             doc_id = _compute_doc_id(doc, "chunk_id")
             preview = doc.page_content[:80].replace("\n", " ")
             logger.debug(f"  [融合结果 {idx}] id={doc_id}, text={preview}...")
+
+        # §31：父 span 记录最终结果（与上面各中间层逐级对照）
+        _annotate_final(
+            query, final_results, top_k=top_k, reranked=bool(self._reranker)
+        )
 
         return final_results
 
@@ -556,6 +925,15 @@ class HybridRetriever:
                 f"sources={info['sources']}"
             )
 
+        # §31：上报融合的明文入参/出参
+        _annotate_rrf(
+            sparse_results,
+            vector_results,
+            sorted_items,
+            rrf_k=self._rrf_k,
+            weights={"sparse": self._sparse_weight, "vector": self._vector_weight},
+        )
+
         # 提取去重后的 Document 列表
         return [info["doc"] for _, info in sorted_items]
 
@@ -598,20 +976,14 @@ class HybridRetriever:
         sparse_task = asyncio.to_thread(
             self._sparse_retrieve, query, sparse_top_k, filter_obj, precomputed_sparse
         )
-        if precomputed_embedding is not None:
-            vector_task = asyncio.to_thread(
-                self._vectorstore.similarity_search_by_vector,
-                precomputed_embedding,
-                vector_top_k,
-                filter=filter_obj,
-            )
-        else:
-            vector_task = asyncio.to_thread(
-                self._vectorstore.similarity_search,
-                query,
-                vector_top_k,
-                filter=filter_obj,
-            )
+        # 稠密路同样走抽出来的 _dense_retrieve（与同步版共用同一份观测逻辑）
+        vector_task = asyncio.to_thread(
+            self._dense_retrieve,
+            query,
+            vector_top_k,
+            filter_obj,
+            precomputed_embedding,
+        )
 
         # 并发等待两路结果
         sparse_results, vector_results = await asyncio.gather(
@@ -641,4 +1013,10 @@ class HybridRetriever:
 
         elapsed = time.time() - start_time
         logger.info(f"异步混合检索完成，返回 {len(final_results)} 个，耗时: {elapsed:.3f}s")
+
+        # §31：父 span 记录最终结果（与各中间层逐级对照）
+        _annotate_final(
+            query, final_results, top_k=top_k, reranked=bool(self._reranker)
+        )
+
         return final_results
