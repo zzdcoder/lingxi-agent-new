@@ -108,4 +108,34 @@ python-docx
 
 modelscope
 
-langsmith==0.12.1
+# ============================================
+# 11. 观测与追踪（§31：Langfuse 为唯一追踪后端）
+# ============================================
+# LangSmith：**已下线，不再显式依赖**。
+# ⚠️ 但 `langsmith` 包仍会被装进环境 —— 它是 langchain-core / langchain-classic /
+# langchain-community 的**传递依赖**（`pip show langsmith` 的 Required-by 可验证），
+# 无法通过本文件移除。这不影响数据安全：没有 `LANGSMITH_TRACING` 环境变量时，
+# langchain-core 不会挂任何 tracer，不会产生任何上报。
+# 本仓对 langsmith 的**显式用法已全部清除**（逐项清单见 agent/observability.py 的 §31 注释）。
+
+# Langfuse（新栈）：链路追踪 + 数据集 + 评分 + 评估。
+# 版本要求（源码级核对）：SDK v5 需 Python>=3.11 且 langchain-core>=1（本仓均满足）；
+# **服务端需 v4.59.0+ 或 Langfuse Cloud** —— 自托管 v3 不支持 SDK v5。
+# 部署模板见 deploy/langfuse/。
+langfuse>=5,<6
+
+# ⚠️⚠️ 不要删除下面两条看似冗余的 opentelemetry 固定 ⚠️⚠️
+#
+# langfuse>=5 依赖 opentelemetry-sdk>=1.45.0，而 chromadb 依赖的
+# `opentelemetry-exporter-otlp-proto-grpc` 会在其 wheel 里**精确钉死**同版本的
+# proto / sdk 兄弟包。只装 langfuse 会出现如下冲突（实测）：
+#   opentelemetry-exporter-otlp-proto-grpc 1.42.1 requires
+#   opentelemetry-proto==1.42.1, but you have opentelemetry-proto 1.45.1
+# 表现为 `pip check` 报 3 条冲突；虽然运行时未立即崩溃，但序列化层版本错配
+# 属于典型的"迟早炸"隐患，且排查成本远高于在此显式对齐。
+#
+# 修法：把整个 otel 家族统一到同一版本。升级 langfuse 时**同步检查并上调**这里。
+# 回归：`pip check` 必须输出 "No broken requirements found."，
+#       且 `scripts/smoke_langfuse_integration.py` 与 `scripts/smoke_observability.py` 全绿。
+opentelemetry-sdk==1.45.1
+opentelemetry-exporter-otlp-proto-grpc==1.45.1

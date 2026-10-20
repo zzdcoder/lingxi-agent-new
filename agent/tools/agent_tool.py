@@ -24,8 +24,9 @@ import logging
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Optional
 
+from pydantic import BeforeValidator, ValidationInfo
 from sqlalchemy import text
 
 from langchain_core.tools import ToolException, tool
@@ -163,6 +164,175 @@ class DbToolSystemError(DbToolError):
     """
 
 
+# =============================================================================
+# §30：对象 / 数组型工具参数必须在 **schema 校验层** 容错
+# =============================================================================
+#
+# 生产 trace=324c3282c3a243ba / b83aab5edf7a409b（2026-10-15 17:03）：
+#   用户「给我把这个用户进行逻辑删除」→ 模型发出
+#   `update_data(table='user', filters='{"id": 1, "username": "dada"}', values={'deleted': 1})`
+#   —— `filters` 是 **JSON 字符串**（不是对象）→ HITL 中断 → 用户**批准** →
+#   工具执行时报 `filters: Input should be a valid dictionary`（pydantic 参数校验）
+#   → **写操作从未执行**（`user` 表一条 UPDATE 都没有）→ 模型读到错误后**重新规划**、
+#   又发一次同样的写操作 → 新的审批中断 → `approval_service` 的 F3.1/F3.7 判
+#   「审批决策未生效」→ `task_execution.status=failed`。
+#   用户视角：**审批通过了，却什么都没发生**。
+#
+# 根因：§20 F3.6 的 `_coerce_json_object` 容错只写在**执行体内部**
+#   （`_validate_filters` / `_validate_values`），而 `StructuredTool.from_function`
+#   会依据函数**签名**推断 pydantic `args_schema`，并在 `BaseTool._parse_input`
+#   阶段先做一次参数校验 —— 字符串形式的 `filters` **在校验阶段就被拒**，
+#   根本进不到执行体：那段容错对该形态是**不可达代码**。
+#
+# 修法（把容错**前移**到 schema 层，而不是再加一条提示词）：
+#   用 `Annotated[..., BeforeValidator(...)]` 声明对象 / 数组型参数，
+#   让 pydantic 在**判类型之前**先跑归一化：
+#     - 模型给 JSON 字符串（`'{"id": 1}'`）→ 还原成对象后**通过校验**；
+#     - 模型给逗号串（`columns='id, username'`）或 JSON 数组串 → 切成字符串数组；
+#     - 无法解析 → 抛 `ValueError`，附**可操作的中文提示**（而非裸 pydantic 文案），
+#       由 langgraph `tool_node` 转成 ToolMessage 回灌模型
+#       （`TOOL_INVOCATION_ERROR_TEMPLATE`，见 `langgraph/prebuilt/tool_node.py`）。
+#
+# 为什么不采用另两种做法：
+#   - 显式传 `args_schema`：需要手抄全部签名 → 与真实签名漂移（项目已踩过同类坑）；
+#   - 只在提示词里强调「filters 必须是对象」：**C1 提示词治不住就上机制** ——
+#     模型"偶尔"给字符串是能力问题，必须由代码兜底。
+#
+# 不动模型可见的 schema：`filters` 仍是 object、`columns` 仍是 array，
+# 不引入提示词漂移；容错只发生在**校验层**（`BeforeValidator` 不改变 JSON Schema）。
+#
+# 回归：`scripts/smoke_tool_arg_coercion.py`
+#   A 组 schema 不变量 / 归一化行为 / 不可解析时的文案
+#   B 组 端到端：**批准后写操作真的执行**，且不再拖出冗余中断。
+# =============================================================================
+
+
+def _coerce_json_object_value(value: Any, *, field: str) -> Dict[str, Any]:
+    """
+    §20 F3.6 / §30：把「模型偶尔给成 JSON 字符串」的字段宽容地还原成 dict。
+
+    生产实测（trace=00b0b22f2b0446b7 + trace=324c3282c3a243ba）：模型把
+    `filters` 传成 `'{"username": "testuser99"}'`（**字符串**）而不是对象，
+    而工具签名声明的是 `Dict`。
+
+    本函数是**唯一实现**，两个调用点共用：
+      - 执行体内：`DbToolExecutor._validate_filters` / `_validate_values`；
+      - 校验层：模块级 `_coerce_object_arg`（§30 的 `BeforeValidator`）。
+
+    容忍三类输入：
+    - 已是 dict → 原样返回；
+    - JSON 字符串（如 `'{"a": 1}'`，含被双重编码的 `'"{\\"a\\": 1}"'`）→ 解析；
+    - 空串 / `"{}"` / `None` → 返回空 dict，交由调用方按「必填」判定。
+
+    :param value: 待还原的值
+    :param field: 字段名（用于错误文案）
+    :return: 解析后的 dict
+    :raises DbToolError: 是字符串但无法解析成 JSON 对象
+    """
+    if value is None:
+        return {}
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw or raw in ("{}", "null", "None"):
+            return {}
+        # 最多解两层：应对 `'"{\\"a\\": 1}"'` 这类双重编码
+        for _ in range(2):
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, TypeError):
+                break
+            if isinstance(parsed, dict):
+                logger.info(
+                    f"[DbTool] {field} 由 JSON 字符串还原为对象（模型格式容错）"
+                )
+                metrics.incr("agent.tool.json_coerce.applied")
+                return parsed
+            if isinstance(parsed, str) and parsed.strip() != raw:
+                raw = parsed.strip()
+                continue
+            break
+        raise DbToolError(
+            f"{field} 必须是对象（如 {{\"列名\": \"值\"}}），"
+            f"收到的是无法解析的字符串：{value[:80]}"
+        )
+    raise DbToolError(f"{field} 必须为对象，收到 {type(value).__name__}")
+
+
+def _coerce_object_arg(value: Any, info: ValidationInfo) -> Any:
+    """
+    §30：**对象型**参数的 schema 层容错（pydantic `BeforeValidator`）。
+
+    非字符串原样放行（交给 pydantic 按类型判定）；字符串走
+    `_coerce_json_object_value` 还原。无法解析时抛 `ValueError` ——
+    pydantic 会把它包成 `Value error, <中文提示>`，langgraph 的 tool_node
+    再把整条校验错误作为 ToolMessage 回灌模型，模型能据此**换正确格式重试**
+    （而不是像裸 pydantic 文案那样只会「Input should be a valid dictionary」）。
+
+    :param value: 模型给的原始参数值
+    :param info: pydantic `ValidationInfo`（用于错误文案带上字段名）
+    :return: dict（或原样非字符串值）
+    :raises ValueError: 字符串无法还原为 JSON 对象
+    """
+    if not isinstance(value, str):
+        return value
+    field = getattr(info, "field_name", None) or "该参数"
+    try:
+        return _coerce_json_object_value(value, field=field)
+    except DbToolError as e:
+        raise ValueError(str(e)) from None
+
+
+def _coerce_string_list_arg(value: Any, info: ValidationInfo) -> Any:
+    """
+    §30：**字符串数组型**参数的 schema 层容错（pydantic `BeforeValidator`）。
+
+    容忍三种形态（与 `aggregate_data` 里 `group_by` 的历史容错口径一致）：
+      - 已经是 list → 原样（元素转字符串）；
+      - JSON 数组字符串（`'["id"]'`，含双重编码）→ 解析；
+      - 逗号串（`'id, username'`）→ 按逗号切分、去空白、丢空项。
+    空串 / 全空白 → `[]`（等价于「未指定」，避免把「没填」变成校验错误）。
+
+    :param value: 模型给的原始参数值
+    :param info: pydantic `ValidationInfo`（保留形参，便于未来扩展文案）
+    :return: list[str]（或原样非字符串值）
+    """
+    _ = info  # 文案扩展预留
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return []
+        for _ in range(2):
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, TypeError):
+                break
+            if isinstance(parsed, list):
+                return [str(item) for item in parsed if str(item or "").strip()]
+            if isinstance(parsed, str) and parsed.strip() != raw:
+                raw = parsed.strip()
+                continue
+            break
+        return [part.strip() for part in raw.split(",") if part.strip()]
+    if isinstance(value, (list, tuple, set)):
+        return [str(item) for item in value if str(item or "").strip()]
+    return value
+
+
+# 参数类型别名（§30）：声明在模块级，便于 `get_type_hints` 解析。
+# 语义：`JsonObjectArg` = 必填对象；`OptionalJsonObjectArg` = 可空对象；
+#       `JsonStringListArg` = 必填字符串数组；`OptionalJsonStringListArg` = 可空字符串数组。
+JsonObjectArg = Annotated[Dict[str, Any], BeforeValidator(_coerce_object_arg)]
+OptionalJsonObjectArg = Annotated[
+    Optional[Dict[str, Any]], BeforeValidator(_coerce_object_arg)
+]
+JsonStringListArg = Annotated[List[str], BeforeValidator(_coerce_string_list_arg)]
+OptionalJsonStringListArg = Annotated[
+    Optional[List[str]], BeforeValidator(_coerce_string_list_arg)
+]
+
+
 class DbToolExecutor:
     """数据库工具执行器：白名单 + 参数化 + LIMIT + 超时保护"""
 
@@ -278,53 +448,12 @@ class DbToolExecutor:
     @staticmethod
     def _coerce_json_object(value: Any, *, field: str) -> Dict[str, Any]:
         """
-        §20 F3.6：把「模型偶尔给成 JSON 字符串」的字段宽容地还原成 dict。
+        兼容入口：实现在模块级 `_coerce_json_object_value`（§20 F3.6 / §30）。
 
-        生产实测（trace=00b0b22f2b0446b7）：模型把 `filters` 传成
-        `'{"username": "testuser99"}'`（**字符串**）而不是对象，
-        而工具签名声明的是 `Dict`。原实现直接 `isinstance(filters, dict)`
-        判否 → 抛「过滤条件必须为对象」→ 错误回灌模型 → 多一次 LLM 往返
-        自我纠错，甚至让写操作半途而废。
-
-        容忍三类输入：
-        - 已是 dict → 原样返回；
-        - JSON 字符串（如 `'{"a": 1}'`，含被双重编码的 `'"{\\"a\\": 1}"'`）→ 解析；
-        - 空串 / `"{}"` / `None` → 返回空 dict，交由调用方按「必填」判定。
-
-        :param value: 待还原的值
-        :param field: 字段名（用于错误文案）
-        :return: 解析后的 dict
-        :raises DbToolError: 是字符串但无法解析成 JSON 对象
+        保留本静态方法是为了既有调用点（`_validate_filters` / `_validate_values` /
+        `scripts/smoke_final_integration.py`）零改动。
         """
-        if value is None:
-            return {}
-        if isinstance(value, dict):
-            return value
-        if isinstance(value, str):
-            raw = value.strip()
-            if not raw or raw in ("{}", "null", "None"):
-                return {}
-            # 最多解两层：应对 `'"{\\"a\\": 1}"'` 这类双重编码
-            for _ in range(2):
-                try:
-                    parsed = json.loads(raw)
-                except (ValueError, TypeError):
-                    break
-                if isinstance(parsed, dict):
-                    logger.info(
-                        f"[DbTool] {field} 由 JSON 字符串还原为对象（模型格式容错）"
-                    )
-                    metrics.incr("agent.tool.json_coerce.applied")
-                    return parsed
-                if isinstance(parsed, str) and parsed.strip() != raw:
-                    raw = parsed.strip()
-                    continue
-                break
-            raise DbToolError(
-                f"{field} 必须是对象（如 {{\"列名\": \"值\"}}），"
-                f"收到的是无法解析的字符串：{value[:80]}"
-            )
-        raise DbToolError(f"{field} 必须为对象，收到 {type(value).__name__}")
+        return _coerce_json_object_value(value, field=field)
 
     @staticmethod
     def _validate_filters(filters: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -471,8 +600,8 @@ class DbToolExecutor:
     async def query_data(
         self,
         table: str,
-        columns: Optional[List[str]] = None,
-        filters: Optional[Dict[str, Any]] = None,
+        columns: OptionalJsonStringListArg = None,
+        filters: OptionalJsonObjectArg = None,
         limit: Optional[int] = None,
     ) -> dict:
         """
@@ -533,8 +662,8 @@ class DbToolExecutor:
         table: str,
         agg: str = "count",
         column: Optional[str] = None,
-        group_by: Optional[List[str]] = None,
-        filters: Optional[Dict[str, Any]] = None,
+        group_by: OptionalJsonStringListArg = None,
+        filters: OptionalJsonObjectArg = None,
         limit: Optional[int] = None,
     ) -> dict:
         """
@@ -663,7 +792,7 @@ class DbToolExecutor:
 
     @_audited
     async def insert_data(
-        self, table: str, values: Dict[str, Any], user_intent_quote: str
+        self, table: str, values: JsonObjectArg, user_intent_quote: str
     ) -> dict:
         """
         插入单条数据（写操作二次确认：必须引用用户原话中的插入意图）。
@@ -711,9 +840,9 @@ class DbToolExecutor:
     async def update_data(
         self,
         table: str,
-        values: Dict[str, Any],
+        values: JsonObjectArg,
         user_intent_quote: str,
-        filters: Optional[Dict[str, Any]] = None,
+        filters: OptionalJsonObjectArg = None,
     ) -> dict:
         """
         按条件更新数据（必须携带过滤条件防止全表更新，且二次确认写意图）。
@@ -774,7 +903,7 @@ class DbToolExecutor:
         self,
         table: str,
         user_intent_quote: str,
-        filters: Optional[Dict[str, Any]] = None,
+        filters: OptionalJsonObjectArg = None,
     ) -> dict:
         """
         按条件删除数据（必须携带过滤条件防止全表删除，且二次确认写意图）。
@@ -1064,7 +1193,7 @@ class ClarifyTool:
 
 
 @tool
-async def ask_user(questions: List[str]) -> str:
+async def ask_user(questions: JsonStringListArg) -> str:
     """当执行任务所需的关键信息不足时，向用户批量追问以获取补充信息。
 
     适用场景：用户请求缺少必要参数（如查询条件不明确、数据主键缺失、

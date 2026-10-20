@@ -13,18 +13,9 @@ RAG 评估运行入口
     4. 对检索结果运行 3 个检索评估器
     5. 对生成答案运行 4 个生成评估器
     6. 汇总结果，输出格式化评估报告
-    7. 同时上传到 LangSmith（使用 @traceable 包装）
+    7. 评估链路经 `traced()` 上报到 Langfuse（需 `LANGFUSE_ENABLED=true`）
 
 使用示例：
-    # 列出 LangSmith 账号下所有数据集（便于查找名称）
-    python -m evaluation.run_eval --list-datasets
-
-    # 从 LangSmith 拉取数据集进行全链路评估
-    python -m evaluation.run_eval --mode full --langsmith-dataset my-rag-dataset
-
-    # 通过数据集 ID 拉取（用于重名场景）
-    python -m evaluation.run_eval --mode full --langsmith-dataset-id <uuid>
-
     # 使用本地 JSON 数据集
     python -m evaluation.run_eval --mode full --dataset ./eval_data.json
 
@@ -32,7 +23,11 @@ RAG 评估运行入口
     python -m evaluation.run_eval --mode full
 
     # 仅评估检索阶段
-    python -m evaluation.run_eval --mode retrieval --langsmith-dataset my-rag-dataset
+    python -m evaluation.run_eval --mode retrieval --dataset ./eval_data.json
+
+> §31：原「从 LangSmith 拉取/上传数据集」的能力已下线，
+> 数据源只剩**本地 JSON**与**内置示例**两种。
+> 需要远程数据集请改用 Langfuse Dataset（迁移文档 §6.10）。
 """
 
 from __future__ import annotations
@@ -48,20 +43,17 @@ from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
 from langchain_openai import ChatOpenAI
-from langsmith import traceable
 
 # 确保项目根目录在 sys.path 中（支持 python -m 与直接运行两种方式）
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
+from agent.observability import traced
 from core.config import settings
 from evaluation.dataset import (
     EvalExample,
     SAMPLE_EXAMPLES,
-    fetch_dataset_from_langsmith,
-    fetch_dataset_from_langsmith_by_id,
-    list_langsmith_datasets,
     load_dataset,
 )
 from evaluation.evaluators import (
@@ -71,7 +63,6 @@ from evaluation.evaluators import (
     ALL_EVALUATORS,
     EvaluationResult,
     LLMJudge,
-    RunEvaluator,
     docs_to_texts,
     run_evaluators_async,
 )
@@ -153,7 +144,7 @@ class EvalReport:
 # LLM 答案生成
 # =============================================================================
 
-@traceable(name="eval_generate_answer", tags=["evaluation", "generation"])
+@traced("eval.generate_answer", as_type="chain")
 async def generate_answer(query: str, contexts: List[str]) -> str:
     """
     使用 qwen-turbo 根据检索上下文生成答案。
@@ -189,11 +180,11 @@ async def generate_answer(query: str, contexts: List[str]) -> str:
 # 全链路评估核心
 # =============================================================================
 
-@traceable(name="eval_full_pipeline", tags=["evaluation", "full"])
+@traced("eval.full_pipeline", as_type="chain", capture_output=False)
 async def evaluate_example_full(
     example: EvalExample,
     retriever: Any,
-    evaluators: Optional[List[RunEvaluator]] = None,
+    evaluators: Optional[List[LLMJudge]] = None,
 ) -> ExampleResult:
     """
     对单条样例执行全链路评估。
@@ -252,7 +243,7 @@ async def evaluate_example_full(
 async def evaluate_example_retrieval_only(
     example: EvalExample,
     retriever: Any,
-    evaluators: Optional[List[RunEvaluator]] = None,
+    evaluators: Optional[List[LLMJudge]] = None,
 ) -> ExampleResult:
     """仅评估检索阶段。"""
     evaluators = evaluators or RETRIEVAL_EVALUATORS
@@ -278,7 +269,7 @@ async def evaluate_example_retrieval_only(
 async def evaluate_example_generation_only(
     example: EvalExample,
     retriever: Any,
-    evaluators: Optional[List[RunEvaluator]] = None,
+    evaluators: Optional[List[LLMJudge]] = None,
 ) -> ExampleResult:
     """
     仅评估生成阶段。
@@ -394,7 +385,7 @@ def format_report(report: EvalReport) -> str:
     """
     lines: List[str] = []
     lines.append("=" * 80)
-    lines.append("                    RAG 评估报告 (LangSmith)")
+    lines.append("                    RAG 评估报告")
     lines.append("=" * 80)
     lines.append(f"评估模式: {report.mode}")
     lines.append(f"样例总数: {report.total_examples}")
@@ -450,7 +441,7 @@ def _score_to_grade(score: float) -> str:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="LangSmith RAG 评估入口",
+        description="RAG 评估入口（本地数据集）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
@@ -459,27 +450,12 @@ def parse_args() -> argparse.Namespace:
         default="full",
         help="评估模式: retrieval=仅检索, generation=仅生成, full=全链路 (默认 full)",
     )
-    # 数据源参数（三选一，优先级: --langsmith-dataset > --dataset > 内置示例）
-    parser.add_argument(
-        "--langsmith-dataset", type=str, default=None,
-        help="从 LangSmith 拉取数据集，传入数据集名称。与 --dataset 互斥",
-    )
-    parser.add_argument(
-        "--langsmith-dataset-id", type=str, default=None,
-        help="从 LangSmith 拉取数据集，传入数据集 UUID（用于重名场景）。"
-             "与 --langsmith-dataset 互斥",
-    )
-    parser.add_argument(
-        "--list-datasets", action="store_true",
-        help="列出 LangSmith 账号下所有数据集后退出（便于查找名称）",
-    )
+    # 数据源参数：§31 起只支持本地 JSON 或内置示例
+    # （原 --langsmith-dataset / --langsmith-dataset-id / --list-datasets /
+    #   --upload-langsmith 已随 LangSmith 下线移除）
     parser.add_argument(
         "--dataset", type=str, default=None,
         help="评估数据集 JSON 文件路径（本地数据源）。未指定时使用内置示例数据",
-    )
-    parser.add_argument(
-        "--upload-langsmith", action="store_true", default=True,
-        help="是否上传评估结果到 LangSmith (默认开启，需配置 LANGSMITH_API_KEY)",
     )
     parser.add_argument(
         "--log-level", default="INFO",
@@ -499,7 +475,7 @@ def _setup_logging(level: str) -> None:
 
 async def async_main(args: argparse.Namespace) -> EvalReport:
     """异步主流程，便于在测试中调用。"""
-    # 1. 加载数据集（支持三种数据源，优先级: LangSmith > 本地 JSON > 内置示例）
+    # 1. 加载数据集（本地 JSON 或内置示例）
     examples = _load_examples(args)
 
     logger.info(
@@ -515,16 +491,11 @@ async def async_main(args: argparse.Namespace) -> EvalReport:
     report = await run_evaluation(examples, args.mode, retriever)
 
     # 4. 输出报告
+    # §31：原「上传汇总到 LangSmith 反馈系统」已移除。
+    # 若需要把均分回写到观测平台，可在调用侧用
+    # `agent.observability.score_current_trace(name, value)` 在 trace 上下文内完成，
+    # 或走 Langfuse 的 experiments/scores API（见迁移文档 §6.10）。
     print(format_report(report))
-
-    # 5. 上传 LangSmith（可选）
-    # 注：评估过程中的 @traceable 已自动上传 trace，
-    # 此处补充上传汇总结果到 LangSmith 的反馈系统
-    if args.upload_langsmith:
-        try:
-            _upload_summary_to_langsmith(report)
-        except Exception as e:
-            logger.warning(f"上传汇总结果到 LangSmith 失败（非致命）: {e}")
 
     return report
 
@@ -533,112 +504,31 @@ def _load_examples(args: argparse.Namespace) -> List[EvalExample]:
     """
     根据命令行参数加载评估样例。
 
-    数据源优先级：
-        1. --langsmith-dataset / --langsmith-dataset-id：从 LangSmith 平台拉取
-        2. --dataset：从本地 JSON 文件加载
-        3. 默认：使用内置示例数据
+    数据源优先级（§31 起）：
+        1. --dataset：从本地 JSON 文件加载
+        2. 默认：使用内置示例数据
+
+    > 原「从 LangSmith 拉取数据集」的两条路径已下线。需要远程数据集时，
+    > 应改用 Langfuse Dataset（`create_dataset` / `get_dataset`）。
 
     Args:
         args: 命令行参数。
 
     Returns:
         EvalExample 列表。
-
-    Raises:
-        ValueError: 同时指定了互斥的数据源参数。
     """
-    # 参数互斥校验
-    ls_sources = [args.langsmith_dataset, args.langsmith_dataset_id]
-    specified_ls = [s for s in ls_sources if s]
-    if len(specified_ls) > 1:
-        raise ValueError(
-            "--langsmith-dataset 与 --langsmith-dataset-id 互斥，请只指定一个"
-        )
-    if specified_ls and args.dataset:
-        raise ValueError(
-            "--langsmith-dataset(-id) 与 --dataset 互斥，请只指定一个数据源"
-        )
-
-    # 1. LangSmith 数据集（按名称）
-    if args.langsmith_dataset:
-        logger.info(f"从 LangSmith 拉取数据集: {args.langsmith_dataset}")
-        return fetch_dataset_from_langsmith(args.langsmith_dataset)
-
-    # 2. LangSmith 数据集（按 ID，用于重名场景）
-    if args.langsmith_dataset_id:
-        logger.info(f"从 LangSmith 拉取数据集 (ID): {args.langsmith_dataset_id}")
-        return fetch_dataset_from_langsmith_by_id(args.langsmith_dataset_id)
-
-    # 3. 本地 JSON 文件
     if args.dataset:
         logger.info(f"从本地 JSON 加载数据集: {args.dataset}")
         return load_dataset(args.dataset)
 
-    # 4. 默认：内置示例
     logger.info("未指定数据源，使用内置示例数据 (3 条)")
     return SAMPLE_EXAMPLES
-
-
-def _upload_summary_to_langsmith(report: EvalReport) -> None:
-    """
-    将评估汇总结果上传到 LangSmith。
-
-    通过 langsmith.Client.create_feedback 上传每个指标的均分，
-    便于在 LangSmith 仪表盘中可视化追踪。
-    """
-    from langsmith import Client
-
-    client = Client()
-    averages = report.metric_averages()
-    project_name = os.getenv("LANGSMITH_PROJECT", "lingxi-agent")
-
-    for metric_name, score in averages.items():
-        client.create_feedback(
-            key=f"{metric_name}_avg",
-            score=score,
-            comment=f"{report.mode} 模式下 {metric_name} 在 {report.total_examples} "
-                    f"条样例上的平均分",
-            project_name=project_name,
-        )
-    logger.info(
-        f"评估汇总已上传 LangSmith: {len(averages)} 个指标, 项目: {project_name}"
-    )
-
-
-def _print_langsmith_datasets() -> None:
-    """列出 LangSmith 账号下所有数据集，以表格形式打印。"""
-    try:
-        datasets = list_langsmith_datasets()
-    except Exception as e:
-        print(f"获取 LangSmith 数据集列表失败: {e}")
-        return
-
-    if not datasets:
-        print("LangSmith 账号下暂无数据集")
-        return
-
-    print("=" * 90)
-    print(f"{'序号':<6}{'名称':<30}{'ID':<40}{'创建时间'}")
-    print("-" * 90)
-    for idx, ds in enumerate(datasets, 1):
-        print(f"{idx:<6}{ds['name']:<30}{ds['id']:<40}{ds['created_at']}")
-    print("=" * 90)
-    print(f"共 {len(datasets)} 个数据集")
-    print("\n使用方式:")
-    print("  python -m evaluation.run_eval --langsmith-dataset <名称>")
-    print("  python -m evaluation.run_eval --langsmith-dataset-id <ID>")
 
 
 def main() -> None:
     """命令行入口。"""
     args = parse_args()
     _setup_logging(args.log_level)
-
-    # --list-datasets: 仅列出 LangSmith 数据集后退出
-    if args.list_datasets:
-        _print_langsmith_datasets()
-        return
-
     asyncio.run(async_main(args))
 
 

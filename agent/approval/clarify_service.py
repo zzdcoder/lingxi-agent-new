@@ -34,7 +34,9 @@ from agent.approval import approval_service
 from agent.observability import (
     K_CLARIFY_PREFIX,
     get_trace_id,
+    langfuse_handler,
     metrics,
+    request_span,
     run_metadata,
     run_tags,
 )
@@ -161,7 +163,7 @@ def _resume_config(
     resume_value: dict,
 ) -> dict:
     """
-    构造恢复图执行的运行配置（阶段 4：统一携带递归上限与 LangSmith 元数据）。
+    构造恢复图执行的运行配置（阶段 4：统一携带递归上限与 trace 元数据）。
 
     §20 F3.0：`clarify_resume` 必须随 config 下发。
     主图的 `Command(resume=...)` 只能恢复**主图自己**的中断；`ask_user` 追问实际
@@ -173,15 +175,19 @@ def _resume_config(
     :param clarify: 追问单对象
     :param queue: SSE 队列（可能为 None）
     :param db: 数据库会话
-    :param clarify_id: 追问单 ID（LangSmith 检索维度）
+    :param clarify_id: 追问单 ID（检索维度）
     :param resume_value: 透传给内层 Agent 的恢复载荷（answers / canceled）
     """
-    return {
+    # §31 恢复轮 trace 续接：复用**中断那一轮**的 trace_id，使「追问 → 等待回答 →
+    # 恢复执行」落在同一条 Langfuse trace 上（取不到时退回当前上下文）。
+    resume_trace = approval_service.get_resume_trace(clarify_id) or get_trace_id()
+
+    config = {
         "configurable": {
             "thread_id": clarify.conversation_id,
             "sse_queue": queue,
             "db": db,
-            "trace_id": get_trace_id(),
+            "trace_id": resume_trace,
             "clarify_resume": resume_value,
             "clarify_id": clarify_id,
         },
@@ -192,6 +198,11 @@ def _resume_config(
         ),
         "tags": run_tags(),
     }
+    # Langfuse 回调需显式下发；未启用时不写该键，保持与改动前逐字节一致
+    _lf_handler = langfuse_handler()
+    if _lf_handler is not None:
+        config["callbacks"] = [_lf_handler]
+    return config
 
 
 async def resume_clarify(
@@ -247,10 +258,17 @@ async def resume_clarify(
     config = _resume_config(clarify, queue, db, clarify_id, resume_value)
     graph = get_graph()
     try:
-        result = await asyncio.wait_for(
-            graph.ainvoke(Command(resume=resume_value), config),
-            timeout=settings.agent_resume_timeout_seconds,
-        )
+        # 根 span 只包图执行段（追问等待期可能很长，不能被 span 覆盖，见 §8.3）
+        with request_span(
+            "clarify_resume",
+            trace_id=config["configurable"]["trace_id"],
+            session_id=clarify.conversation_id,
+            tags=["clarify_resume"],
+        ):
+            result = await asyncio.wait_for(
+                graph.ainvoke(Command(resume=resume_value), config),
+                timeout=settings.agent_resume_timeout_seconds,
+            )
     except asyncio.TimeoutError:
         logger.error(
             f"[Clarify] 追问恢复执行超时"
@@ -345,10 +363,17 @@ async def cancel_clarify(
     config = _resume_config(clarify, queue, db, clarify_id, resume_value)
     graph = get_graph()
     try:
-        result = await asyncio.wait_for(
-            graph.ainvoke(Command(resume=resume_value), config),
-            timeout=settings.agent_resume_timeout_seconds,
-        )
+        # 根 span 只包图执行段（同 §8.3）
+        with request_span(
+            "clarify_cancel",
+            trace_id=config["configurable"]["trace_id"],
+            session_id=clarify.conversation_id,
+            tags=["clarify_resume"],
+        ):
+            result = await asyncio.wait_for(
+                graph.ainvoke(Command(resume=resume_value), config),
+                timeout=settings.agent_resume_timeout_seconds,
+            )
     except asyncio.TimeoutError:
         logger.error(
             f"[Clarify] 追问取消恢复执行超时"

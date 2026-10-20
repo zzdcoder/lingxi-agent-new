@@ -252,6 +252,9 @@ class SemanticCache:
     SHARE_ANONYMOUS: bool = True
     # 指标前缀（子类覆盖，用于分层观测）
     METRIC_PREFIX: str = "cache.get"
+    # §31：Langfuse span 上标注缓存层用的可读名（子类 RetrievalCache 覆盖为 retrieve）。
+    # 与 METRIC_PREFIX 分开命名：指标前缀面向监控聚合，层名面向 trace 上的可读性。
+    CACHE_LAYER: str = "answer"
     # 日志中的层名（子类覆盖）
     LAYER_LABEL: str = "语义缓存"
 
@@ -431,6 +434,24 @@ class SemanticCache:
         :param ttl_override: 本轮 TTL（None 时用条目自带 `ttl_class`）
         :param metric_prefix: 指标前缀
         """
+        # §31：把「命中/未命中」结论同步标注到当前 Langfuse span。
+        #
+        # 为什么必须标注：三层缓存（向量预取 / 检索 / 答案）命中时 trace 会
+        # **凭空变短** —— 不标注会产生**错误归因**（例：「这次 RAG 好快」
+        # 其实只是答案缓存命中，而非检索或模型变快了），而这正是排查最怕的误导。
+        #
+        # 惰性导入而非模块级 import：本模块被 `rag/*` 与 `app/main.py` 多处引用，
+        # 惰性导入可彻底避免与 `agent.*` 形成 import 环（观测模块本身不依赖 rag）。
+        _layer = getattr(self, "CACHE_LAYER", "unknown")
+
+        def _mark(hit: bool, score: Optional[float] = None) -> None:
+            try:
+                from agent.observability import mark_cache
+
+                mark_cache(_layer, hit, score=score)
+            except Exception:
+                pass  # 观测失败静默，绝不影响缓存语义
+
         if not self.enabled:
             return None
 
@@ -464,6 +485,7 @@ class SemanticCache:
                 m = _metrics()
                 if m is not None:
                     m.incr(f"{metric_prefix}.miss")
+                _mark(False)
                 return None
 
             best_match = results[0]
@@ -478,6 +500,8 @@ class SemanticCache:
                 if m is not None:
                     m.incr(f"{metric_prefix}.miss")
                     m.incr(f"{metric_prefix}.reject.threshold")
+                # 带上分数：便于回答「差多少没命中」（调阈值时最有用的一条信息）
+                _mark(False, best_match.score)
                 return None
 
             # 5. 检查 TTL 过期
@@ -510,6 +534,7 @@ class SemanticCache:
                         if m is not None:
                             m.incr(f"{metric_prefix}.miss")
                             m.incr(f"{metric_prefix}.reject.expired")
+                        _mark(False, best_match.score)
                         return None
                 except (ValueError, TypeError):
                     pass
@@ -525,6 +550,7 @@ class SemanticCache:
                 if m is not None:
                     m.incr(f"{metric_prefix}.miss")
                     m.incr(f"{metric_prefix}.reject.entity")
+                _mark(False, best_match.score)
                 return None
 
             # 7. 更新 hit_count（best-effort，不阻塞返回）
@@ -541,10 +567,12 @@ class SemanticCache:
             m = _metrics()
             if m is not None:
                 m.incr(f"{metric_prefix}.hit")
+            _mark(True, best_match.score)
             return payload, best_match.score
 
         except Exception as e:
             logger.warning(f"{metric_prefix} 查询异常（降级为无缓存）: {e}")
+            _mark(False)
             return None
 
     async def _write(

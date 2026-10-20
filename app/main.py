@@ -43,17 +43,30 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 load_dotenv(".env.dev")
 
-# 观测初始化（阶段 4）：
-# ① trace_id 注入所有既有 logger；② LangSmith 追踪开关。
+# 观测初始化（阶段 4 + §31）：
+# ① trace_id 注入所有既有 logger；② Langfuse 追踪开关（**唯一追踪后端**）。
 # 必须在任何可能造成请求处理前完成，且不因失败阻塞启动。
 try:
-    from agent.observability import init_tracing, install_trace_logging
+    from agent.observability import init_langfuse, install_trace_logging
 
     install_trace_logging(level=logging.INFO)
-    init_tracing(
-        settings.langsmith_tracing,
-        project=settings.langsmith_project,
-        endpoint=settings.langsmith_endpoint,
+    # §31：LangSmith 已下线，追踪后端统一为 Langfuse。
+    # 初始化失败一律降级为「无追踪」，绝不影响业务链路。
+    init_langfuse(
+        settings.langfuse_enabled,
+        settings.langfuse_base_url,
+        environment=settings.langfuse_environment,
+        release=settings.langfuse_release,
+        public_key=settings.langfuse_public_key,
+        secret_key=settings.langfuse_secret_key,
+        sample_rate=settings.langfuse_sample_rate,
+        capture_io=settings.langfuse_capture_io,
+        mask_enabled=settings.langfuse_mask_enabled,
+        flush_at=settings.langfuse_flush_at,
+        flush_interval=settings.langfuse_flush_interval,
+        timeout=settings.langfuse_timeout,
+        media_upload=settings.langfuse_media_upload,
+        auth_check=settings.langfuse_auth_check_on_start,
     )
 except Exception as e:  # 观测自身异常不得阻塞启动
     print(f"[观测] 初始化失败（降级为无观测模式）: {e}")
@@ -250,6 +263,16 @@ async def lifespan(app: FastAPI):
         await close_checkpointer()
     except Exception as e:
         logger.warning(f"审批检查点关闭异常: {e}")
+
+    # §31：冲刷 Langfuse 缓冲区并关闭客户端。
+    # ⚠️ **必须 flush**：SDK 走 OpenTelemetry 批量导出，不刷会**整体丢失**最后一批 span。
+    # 但也不能无限等 —— 内部在守护线程里执行并限时等待，超时即放弃（不阻塞进程退出）。
+    # 放在最后执行：确保此时已无新的 span 产生。
+    try:
+        from agent.observability import shutdown_langfuse
+        shutdown_langfuse(timeout=settings.langfuse_shutdown_flush_timeout)
+    except Exception as e:
+        logger.warning(f"[观测] Langfuse 关闭异常: {e}")
 
 
 app = FastAPI(

@@ -83,7 +83,7 @@ async def _safe_put(queue: asyncio.Queue, frame: bytes, kind: str) -> bool:
     if queue is None:
         return False
     try:
-        from agent.observability import K_SSE_DROPPED, metrics
+        from agent.observability import K_SSE_DROPPED, metrics, score_current_trace
 
         timeout = settings.agent_sse_put_timeout_seconds
         if timeout and timeout > 0:
@@ -95,6 +95,8 @@ async def _safe_put(queue: asyncio.Queue, frame: bytes, kind: str) -> bool:
         # 慢客户端：队列长时间满 → 丢弃该帧，保护服务端内存（连接由上层超时兜底）
         try:
             metrics.incr(K_SSE_DROPPED)
+            # §31：丢帧意味着用户**看到的回答是残缺的**，必须能按 trace 回查
+            score_current_trace("sse.frame_dropped", comment=kind)
         except Exception:
             pass
         logger.warning(

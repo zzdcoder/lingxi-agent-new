@@ -31,8 +31,13 @@ from typing import Any, Dict, List, Optional
 
 from langchain_core.documents import Document
 from langchain_qdrant import QdrantVectorStore
-from langsmith import traceable
 from qdrant_client import QdrantClient
+
+# §31：不再直接依赖 langsmith.traceable —— 改用观测层的 traced() 装饰器。
+# 理由：本模块的装饰器在 **import 期**执行，直接 import langfuse 会让
+# 「未安装 langfuse」的环境在 import 阶段就失败，从而**整个检索链路不可用**。
+# `traced` 内部对两条链路各自做了可选导入兜底（详见其 docstring）。
+from agent.observability import traced
 from qdrant_client.http.models import Filter
 from qdrant_client.models import SparseVector
 
@@ -168,7 +173,13 @@ class CrossEncoderReranker:
         elapsed = time.time() - start_time
         logger.info(f"Cross-Encoder 模型加载完成，耗时: {elapsed:.2f}s")
 
-    @traceable(name="cross_encoder_rerank", tags=["rerank", "cross-encoder"])
+    @traced(
+        "rerank.cross_encoder",
+        as_type="span",
+        tags=["rerank", "cross-encoder"],
+        capture_input=False,   # documents 含全文，禁采入参
+        capture_output=False,
+    )
     def rerank(
         self,
         query: str,
@@ -378,7 +389,13 @@ class HybridRetriever:
     # 核心检索接口
     # -------------------------------------------------------------------------
 
-    @traceable(name="hybrid_retrieve", tags=["retrieval", "hybrid"])
+    @traced(
+        "retrieval.hybrid_retrieve",
+        as_type="retriever",
+        tags=["retrieval", "hybrid"],
+        capture_input=True,    # query 短且对排查最有用
+        capture_output=False,  # 返回 Document 列表（含全文），禁采返回值
+    )
     def retrieve(
         self,
         query: str,
@@ -472,7 +489,13 @@ class HybridRetriever:
     # RRF 融合算法
     # -------------------------------------------------------------------------
 
-    @traceable(name="rrf_fusion", tags=["fusion", "rrf"])
+    @traced(
+        "retrieval.rrf_fusion",
+        as_type="span",
+        tags=["fusion", "rrf"],
+        capture_input=False,
+        capture_output=False,
+    )
     def _rrf_fusion(
         self,
         sparse_results: List[Document],
@@ -540,7 +563,13 @@ class HybridRetriever:
     # 异步检索接口（适配 asyncio 环境）
     # -------------------------------------------------------------------------
 
-    @traceable(name="hybrid_retrieve_async", tags=["retrieval", "hybrid", "async"])
+    @traced(
+        "retrieval.hybrid_retrieve_async",
+        as_type="retriever",
+        tags=["retrieval", "hybrid", "async"],
+        capture_input=True,
+        capture_output=False,
+    )
     async def aretrieve(
         self,
         query: str,

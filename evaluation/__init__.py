@@ -1,5 +1,5 @@
 """
-LangSmith RAG 评估模块
+RAG 评估模块
 
 提供 RAG 全链路评估能力，覆盖检索阶段与生成阶段共 7 个核心指标：
 
@@ -17,19 +17,17 @@ LangSmith RAG 评估模块
 数据集管理：
     - EvalExample:           评估样例数据结构
     - load_dataset:          从 JSON 加载评估数据集
-    - create_langsmith_dataset: 创建 LangSmith Dataset
 
 评估入口：
     - run_eval.main:         命令行评估入口，支持 retrieval/generation/full 三种模式
+
+> §31：原 LangSmith 数据集同步能力（create/fetch/list）已下线，
+> 数据集只从本地 JSON 加载。远程数据集请改用 Langfuse Dataset。
 """
 
 from evaluation.dataset import (
     EvalExample,
     load_dataset,
-    create_langsmith_dataset,
-    fetch_dataset_from_langsmith,
-    fetch_dataset_from_langsmith_by_id,
-    list_langsmith_datasets,
 )
 from evaluation.evaluators import (
     LLMJudge,
@@ -49,10 +47,6 @@ __all__ = [
     # 数据集
     "EvalExample",
     "load_dataset",
-    "create_langsmith_dataset",
-    "fetch_dataset_from_langsmith",
-    "fetch_dataset_from_langsmith_by_id",
-    "list_langsmith_datasets",
     # 基类
     "LLMJudge",
     # 检索阶段评估器

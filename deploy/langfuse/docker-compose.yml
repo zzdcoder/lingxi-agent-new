@@ -1,0 +1,201 @@
+# Langfuse 自托管部署（设计文档 §31 / 迁移方案 §4 方案 A）
+#
+# 来源：精简自官方 https://github.com/langfuse/langfuse/blob/main/docker-compose.yml
+#       （变量名逐一核对，未自行发明）。官方文件是权威；本文件只保留**跑起来必需**的变量，
+#       去掉了与本项目无关的可选特性（in-app agent / AI features / batch export / SSO 白名单），
+#       这些都带默认值，缺失不影响启动。
+#
+# 版本：官方当前主线为 **v4**（镜像 tag `:4`）。⚠️ Python SDK v5 要求服务端 >= v4.59.0，
+#       故**不要**降级到 v3 镜像 —— 降级后 SDK v5 将不受支持。
+#
+# 用途与约束：
+# - **本项目的 trace 含业务数据**（DB 工具 SQL 与返回行、审批载荷、知识库正文），
+#   故生产环境选用自托管而非云端，并要求客户端开启导出期脱敏。
+# - 仅 `langfuse-web`(3000) 需要对使用者开放；其余全部绑定 127.0.0.1。
+# - ⚠️ 官方明确说明：docker compose **无高可用、无水平扩展、无备份**。
+#   要求 HA 需改走 Helm/K8s。本文件适用于单机/验收环境。
+# - ⚠️ 磁盘增长：ClickHouse 约 1~2 GB / 百万 trace（取决于 prompt/completion 长度）。
+#
+# 启动：
+#   cd deploy/langfuse
+#   cp .env.example .env      # 然后按注释生成随机密钥
+#   docker compose up -d
+#   docker compose logs -f langfuse-web   # 等 "Ready"（约 2~3 分钟）
+#   浏览器打开 http://localhost:3000
+
+services:
+  langfuse-worker:
+    # 镜像来源可配置（默认沿用官方 registry）。
+    # 为什么要可变：`docker.langfuse.com` 会把请求跳转到 Docker Hub 的
+    # registry-1.docker.io —— 该域名在国内常被 DNS 污染/超时，且**不走**
+    # Docker 的 registry-mirrors 加速器（加速器只对 docker.io 生效）。
+    # 现象：docker.io 的镜像（redis/clickhouse/postgres）正常拉，唯独 langfuse
+    # 两个镜像报 "failed to resolve reference"。
+    # 处置：在 .env 里设 LANGFUSE_IMAGE_REGISTRY=docker.io，让它走已配置的加速器。
+    image: ${LANGFUSE_IMAGE_REGISTRY:-docker.langfuse.com}/langfuse/langfuse-worker:${LANGFUSE_IMAGE_TAG:-4}
+    restart: always
+    depends_on: &langfuse-depends-on
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    ports:
+      - 127.0.0.1:3030:3030
+    environment: &langfuse-worker-env
+      NEXTAUTH_URL: ${NEXTAUTH_URL:-http://localhost:3000}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://postgres:postgres@postgres:5432/postgres}
+      SALT: ${SALT}                                   # 必填：见 .env.example
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY}                # 必填：openssl rand -hex 32
+      TELEMETRY_ENABLED: ${TELEMETRY_ENABLED:-false}   # 本项目默认关闭匿名遥测
+      CLICKHOUSE_MIGRATION_URL: ${CLICKHOUSE_MIGRATION_URL:-clickhouse://clickhouse:9000}
+      CLICKHOUSE_URL: ${CLICKHOUSE_URL:-http://clickhouse:8123}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-clickhouse}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}      # 必填
+      CLICKHOUSE_CLUSTER_ENABLED: "false"
+      # 事件原始载荷落对象存储（MinIO）
+      LANGFUSE_S3_EVENT_UPLOAD_BUCKET: ${LANGFUSE_S3_EVENT_UPLOAD_BUCKET:-langfuse}
+      LANGFUSE_S3_EVENT_UPLOAD_REGION: ${LANGFUSE_S3_EVENT_UPLOAD_REGION:-auto}
+      LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minio}
+      LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+      LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: ${LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT:-http://minio:9000}
+      LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+      # 媒体（图片/PDF 等）对象存储。本项目客户端已**关闭媒体上传**
+      # （`langfuse_media_upload=False`），故此处主要用于兼容与后续启用。
+      LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: ${LANGFUSE_S3_MEDIA_UPLOAD_BUCKET:-langfuse}
+      LANGFUSE_S3_MEDIA_UPLOAD_REGION: ${LANGFUSE_S3_MEDIA_UPLOAD_REGION:-auto}
+      LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minio}
+      LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+      LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: ${LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT:-http://minio:9000}
+      LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: media/
+      # 单条 observation 字段上限（默认 2 MiB）。检索类 span 已在上报前截断，
+      # 此处是**服务端**兜底，防止异常长载荷撑爆 ClickHouse。
+      LANGFUSE_OBSERVATION_FIELD_SIZE_LIMIT_BYTES: ${LANGFUSE_OBSERVATION_FIELD_SIZE_LIMIT_BYTES:-2097152}
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_AUTH: ${REDIS_AUTH}
+      REDIS_TLS_ENABLED: "false"
+
+  langfuse-web:
+    image: ${LANGFUSE_IMAGE_REGISTRY:-docker.langfuse.com}/langfuse/langfuse:${LANGFUSE_IMAGE_TAG:-4}
+    restart: always
+    depends_on: *langfuse-depends-on
+    ports:
+      - 3000:3000
+    environment:
+      <<: *langfuse-worker-env
+      NEXTAUTH_SECRET: ${NEXTAUTH_SECRET}              # 必填：openssl rand -hex 32
+      # 浏览器直传媒体用的外部地址（必须能从使用者机器访问）。
+      # 走过反向代理/改端口时，此处与 NEXTAUTH_URL 要一起改。
+      LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: ${LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT_EXTERNAL:-http://localhost:9090}
+      LANGFUSE_S3_MEDIA_UPLOAD_INTERNAL_ENDPOINT: http://minio:9000
+      # ---- Headless 初始化：免去手工在 UI 建组织/项目/密钥 ----
+      # 配好这些后，`.env.dev` 里可以直接填固定的 pk/sk，不需要登录 UI 复制。
+      # 不配则首次启动后需在浏览器 Sign up 并手工创建项目。
+      LANGFUSE_INIT_ORG_ID: ${LANGFUSE_INIT_ORG_ID:-}
+      LANGFUSE_INIT_ORG_NAME: ${LANGFUSE_INIT_ORG_NAME:-}
+      LANGFUSE_INIT_PROJECT_ID: ${LANGFUSE_INIT_PROJECT_ID:-}
+      LANGFUSE_INIT_PROJECT_NAME: ${LANGFUSE_INIT_PROJECT_NAME:-}
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_INIT_PROJECT_PUBLIC_KEY:-}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_INIT_PROJECT_SECRET_KEY:-}
+      LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_INIT_USER_EMAIL:-}
+      LANGFUSE_INIT_USER_NAME: ${LANGFUSE_INIT_USER_NAME:-}
+      LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD:-}
+
+  clickhouse:
+    image: docker.io/clickhouse/clickhouse-server:25.12
+    restart: always
+    user: "101:101"
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-clickhouse}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+    volumes:
+      - langfuse_clickhouse_data:/var/lib/clickhouse
+      - langfuse_clickhouse_logs:/var/log/clickhouse-server
+    ports:
+      - 127.0.0.1:8123:8123
+      - 127.0.0.1:9000:9000
+    healthcheck:
+      test: wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 1s
+
+  minio:
+    image: cgr.dev/chainguard/minio
+    restart: always
+    entrypoint: sh
+    command: -c 'mkdir -p /data/langfuse && minio server --address ":9000" --console-address ":9001" /data'
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    ports:
+      - 9090:9000
+      - 127.0.0.1:9091:9001
+    volumes:
+      - langfuse_minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 1s
+      timeout: 5s
+      retries: 5
+      start_period: 1s
+
+  redis:
+    image: docker.io/redis:7
+    restart: always
+    # noeviction 是 Langfuse 的硬要求：队列数据被逐出会静默丢事件
+    command: >
+      --requirepass ${REDIS_AUTH}
+      --maxmemory-policy noeviction
+    ports:
+      - 127.0.0.1:6379:6379
+    volumes:
+      - langfuse_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 10s
+      retries: 10
+
+  postgres:
+    image: docker.io/postgres:${POSTGRES_VERSION:-17}
+    restart: always
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-postgres}
+      TZ: UTC
+      PGTZ: UTC
+    # 宿主机端口可覆盖。**开发机常见冲突**：本机可能已装原生 PostgreSQL 占用 5432，
+    # 此时 Langfuse 的 postgres 会因 "address already in use" 启动失败。
+    # 改 POSTGRES_HOST_PORT 即可绕开 —— 容器内部端口仍是 5432，
+    # DATABASE_URL 用的是容器网络内地址，不受影响。
+    ports:
+      - 127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432
+    volumes:
+      - langfuse_postgres_data:/var/lib/postgresql/data
+
+volumes:
+  langfuse_postgres_data:
+    driver: local
+  langfuse_clickhouse_data:
+    driver: local
+  langfuse_clickhouse_logs:
+    driver: local
+  langfuse_minio_data:
+    driver: local
+  langfuse_redis_data:
+    driver: local

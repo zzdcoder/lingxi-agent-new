@@ -258,6 +258,8 @@ class RetrievalCache(SemanticCache):
     DIM_KEYS = ("kb_version", "top_k")
     SHARE_ANONYMOUS = False
     METRIC_PREFIX = "cache.retrieve"
+    # §31：覆盖父类的缓存层名（父类 _lookup 用它标注 Langfuse span）
+    CACHE_LAYER = "retrieve"
     LAYER_LABEL = "检索缓存"
     # top_k 是整数维度，payload 索引需按 INTEGER 建
     INT_INDEX_FIELDS = ("top_k",)

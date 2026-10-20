@@ -35,7 +35,9 @@ from agent.graph_builder import get_graph
 from agent.observability import (
     K_APPROVAL_PREFIX,
     get_trace_id,
+    langfuse_handler,
     metrics,
+    request_span,
     run_metadata,
     run_tags,
 )
@@ -60,6 +62,10 @@ _pending_queues: dict[str, asyncio.Queue] = {}
 _pending_events: dict[str, asyncio.Event] = {}
 # 后台任务强引用（防止被垃圾回收）
 _background_tasks: set = set()
+# §31 审批单/追问单 ID -> 中断那一轮的 trace_id（供恢复轮续接到同一条 Langfuse trace）。
+# 与 _pending_queues 同生命周期（unregister_queue 一并清理）；上限为防御性设置。
+_pending_trace_ids: dict[str, str] = {}
+_MAX_PENDING_TRACE_IDS = 512
 
 
 # =============================================================================
@@ -78,9 +84,52 @@ def get_queue(approval_id: str) -> Optional[asyncio.Queue]:
 
 
 def unregister_queue(approval_id: str) -> None:
-    """注销审批单对应的 SSE 队列与完成事件。"""
+    """注销审批单对应的 SSE 队列与完成事件（含 §31 的 trace 映射）。"""
     _pending_queues.pop(approval_id, None)
     _pending_events.pop(approval_id, None)
+    _pending_trace_ids.pop(approval_id, None)
+
+
+def register_resume_trace(approval_id: str, trace_id: Optional[str]) -> None:
+    """
+    §31：登记**中断那一轮**的 trace_id，供恢复轮续接同一条 Langfuse trace。
+
+    **为什么需要它**（这是迁移方案里最值钱、也最需要解释的一处设计）：
+
+    审批/追问的恢复发生在**另一个 HTTP 请求**触发的后台任务里。若不干预，
+    Langfuse 会为恢复轮新建一条 trace，「用户提问 → 中断 → 人类等待 → 恢复 →
+    写工具执行」在观测上是断成两截的 —— 而这段恰恰是
+    `docs/interrupt_resume_design.md`（§20/§22/§24/§26/§28）全部事故的发生地。
+    续接后可在同一条 trace 的瀑布图里直接看到「人类等待了多久、恢复后到底跑了什么」。
+
+    **为什么用进程内映射而不是落库**：
+    `approval_request` 表**没有 trace_id 列**（`models/approval_model.py` 已核对），
+    而本仓只有 `Base.metadata.create_all`（**不会改既有表**）→ 加列必须手工 DDL，
+    漏执行会让整个审批链路写入失败（HITL 是最脆弱的路径，不能冒这个险）。
+
+    **已知局限与降级**：进程重启 / 多 worker 部署时映射会丢，此时恢复轮退回
+    「独立 trace + 按 session_id 聚合」，仅损失瀑布图连续性，不影响功能。
+    当前部署为单进程（见 `app/main.py` 的调度器注释），且审批等待期内重启是低频事件。
+    后续若引入迁移能力，应把 trace_id 落库，本函数即改为读库。
+
+    :param approval_id: 审批单 / 追问单 ID
+    :param trace_id: 中断那一轮的 trace_id；为空则忽略（不登记）
+    """
+    if not trace_id or trace_id == "-":
+        return
+    # 防御：与 _pending_queues 同生命周期，但仍设上限，避免异常路径下无界增长
+    if len(_pending_trace_ids) >= _MAX_PENDING_TRACE_IDS:
+        # 简单逐出：dict 保序，弹出最早登记的一项
+        try:
+            _pending_trace_ids.pop(next(iter(_pending_trace_ids)))
+        except Exception:
+            pass
+    _pending_trace_ids[approval_id] = trace_id
+
+
+def get_resume_trace(approval_id: str) -> Optional[str]:
+    """取中断那一轮的 trace_id（未登记 / 已注销返回 None）。"""
+    return _pending_trace_ids.get(approval_id)
 
 
 def set_completed(approval_id: str) -> None:
@@ -294,12 +343,19 @@ async def resume_graph(
     #    主图的 resume 值到不了那里。task_node 重入时会读 `configurable.approval_resume`
     #    并转交内层 Agent，否则审批决策被静默丢弃 → 写操作永不执行。
     resume_value = _build_resume_value(decision, reason, action_count)
+
+    # §31 恢复轮 trace 续接：优先复用**中断那一轮**的 trace_id，
+    # 使「中断 → 人类等待 → 恢复 → 写工具执行」落在同一条 Langfuse trace 上。
+    # 取不到（进程重启 / 多 worker）时退回当前上下文，仅损失瀑布图连续性，不影响功能。
+    resume_trace = get_resume_trace(approval_id) or get_trace_id()
+    _lf_handler = langfuse_handler()
+
     config = {
         "configurable": {
             "thread_id": approval.conversation_id,
             "sse_queue": queue,
             "db": db,
-            "trace_id": get_trace_id(),
+            "trace_id": resume_trace,
             "approval_resume": resume_value,
             "approval_id": approval_id,
         },
@@ -310,12 +366,25 @@ async def resume_graph(
         ),
         "tags": run_tags(),
     }
+    # Langfuse 回调需**显式**下发（与 LangSmith 的全局 tracer 不同）。
+    # 未启用时为 None，此时不写该键，保持与改动前逐字节一致。
+    if _lf_handler is not None:
+        config["callbacks"] = [_lf_handler]
+
     graph = get_graph()
     try:
-        result = await asyncio.wait_for(
-            graph.ainvoke(Command(resume=resume_value), config),
-            timeout=settings.agent_resume_timeout_seconds,
-        )
+        # 根 span 只包**图执行段**：人类等待发生在两次 invoke 之间（可能长达 7200s），
+        # 若被 span 覆盖会产生「两小时长的 span」，Langfuse 时间轴完全不可读（§8.3）。
+        with request_span(
+            "approval_resume",
+            trace_id=resume_trace,
+            session_id=approval.conversation_id,
+            tags=["approval_resume"],
+        ):
+            result = await asyncio.wait_for(
+                graph.ainvoke(Command(resume=resume_value), config),
+                timeout=settings.agent_resume_timeout_seconds,
+            )
     except asyncio.TimeoutError:
         error = f"审批恢复执行超时（>{settings.agent_resume_timeout_seconds}s）"
         logger.error(f"[Approval] {error}: approval_id={approval_id} trace_id={get_trace_id()}")

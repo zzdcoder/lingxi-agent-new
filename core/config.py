@@ -136,9 +136,10 @@ class Settings(BaseSettings):
     # ============================================================
     trace_id_header: str = "X-Trace-Id"            # 响应头中的链路追踪 ID 字段名
     agent_metrics_enabled: bool = True             # 进程内指标采集总开关
-    langsmith_tracing: bool = False                # LangSmith 链路追踪开关（需配合 LANGSMITH_API_KEY 环境变量）
-    langsmith_project: str = "lingxi-agent"        # LangSmith 项目名（控制台过滤维度）
-    langsmith_endpoint: str = "https://api.smith.langchain.com"  # LangSmith 服务端点（自建填自托管地址）
+    # 注：原 langsmith_tracing / langsmith_project / langsmith_endpoint 三项已于 §31 下线。
+    # 追踪后端统一为 Langfuse（配置见下方 §31 段）。`langsmith` 包仍会作为
+    # langchain-core 的传递依赖存在，但只要没有 LANGSMITH_TRACING 环境变量，
+    # langchain-core 就不会挂 tracer，不会产生任何上报。
 
     # 超时体系（三层工具/LLM/任务 之外的补全：整体请求 / 汇聚 LLM / 恢复执行）
     agent_request_timeout_seconds: int = 180       # 单次 /api/agent/chat 主图执行整体超时（秒）
@@ -150,6 +151,43 @@ class Settings(BaseSettings):
     # SSE 背压与丢帧保护（防慢客户端拖垮服务端）
     agent_sse_queue_maxsize: int = 1000            # SSE 事件队列容量（0 表示无界，不推荐）
     agent_sse_put_timeout_seconds: float = 2.0     # 队列满时投递的最长等待时间（超时丢弃并记录）
+
+    # ============================================================
+    # Langfuse 链路追踪（§31：唯一追踪后端）
+    # ============================================================
+    # 迁移动因：LangSmith 只有云版、无法自托管，而本项目的 trace 里**含业务库真实数据**
+    # （DB 工具的 SQL 与返回行、审批载荷、知识库正文）→ 需要「导出期脱敏 + 数据不出域」。
+    # 部署方式见 `docs/langfuse_deployment_guide.md`；设计要点见 `agent/observability.py` 的 §31 段。
+    #
+    # 回滚：`langfuse_enabled=False` 即回到「只有本地日志 + 进程内指标」的旧行为，
+    # 与已下线的 LangSmith 无关：关闭即回到「仅本地日志 + 进程内指标」的旧行为。
+    #
+    # 版本要求（源码级核对 langfuse 5.0.1）：SDK v5 需 Python>=3.11（本仓 3.13）且
+    # langchain-core>=1（本仓 1.6.1）；服务端需 v4.59.0+ 或 Langfuse Cloud。
+    langfuse_enabled: bool = False                 # Langfuse 追踪总开关（默认关闭）
+    langfuse_base_url: str = ""                    # Langfuse 服务地址。**必须显式配置**：
+                                                   # SDK 的默认值是 https://cloud.langfuse.com，
+                                                   # 留空会**静默把 trace 发往云端** ——
+                                                   # 故本仓约定「base_url 为空即拒绝启用」，不继承 SDK 默认值
+    langfuse_public_key: str = ""                  # 经环境变量 LANGFUSE_PUBLIC_KEY 注入，禁止硬编码
+    langfuse_secret_key: str = ""                  # 经环境变量 LANGFUSE_SECRET_KEY 注入，禁止硬编码/落日志
+    langfuse_environment: str = "dev"              # 环境维度（LANGFUSE_TRACING_ENVIRONMENT），供控制台按环境过滤
+    langfuse_release: str = ""                     # 发布版本（建议 git short sha），用于按版本对比指标
+    langfuse_sample_rate: float = 1.0              # 采样率。**默认全采**，理由：本仓价值集中在**低频异常路径**
+                                                   # （审批中断 / 恢复错位 / 熔断 / 同参空转），
+                                                   # 采样会优先把它们采走；且该参数是客户端**全局 per-trace**，
+                                                   # 无法让写操作单独全采 → 宁可全采，等量真压垮 ClickHouse 再降
+    langfuse_capture_io: bool = True               # 是否上报输入输出正文。False 时由 mask 整体置空（应急开关）
+    langfuse_mask_enabled: bool = True             # 导出期脱敏开关（**生产必须 True**）。见 agent/observability_mask.py
+    langfuse_media_upload: bool = False            # 是否允许 SDK 检测并上传媒体文件。**默认关闭**：
+                                                   # SDK 默认值是开启，而本仓处理 PDF/图片上传，
+                                                   # 开启会把文件本体送去 Langfuse —— 我们不需要，且是数据外泄面
+    langfuse_flush_at: int = 15                    # 批量导出条数阈值（LANGFUSE_FLUSH_AT）
+    langfuse_flush_interval: float = 1.0           # 批量导出间隔（秒，LANGFUSE_FLUSH_INTERVAL）
+    langfuse_timeout: float = 5.0                  # SDK API 请求超时（秒，LANGFUSE_TIMEOUT）。
+                                                   # **不得放大**：导出跑在 OTel 后台线程上，超时过大会堆积
+    langfuse_auth_check_on_start: bool = True      # 启动时做一次连通性校验（auth_check），结果进 /health?detailed
+    langfuse_shutdown_flush_timeout: float = 5.0   # 进程退出 flush+shutdown 的上限（秒），防退出挂死
 
     # ============================================================
     # LLM 思考过程与任务流式输出（设计文档 §21）

@@ -59,6 +59,9 @@ async def collect_health(session_factory) -> Dict[str, Any]:
     components["retrieval"] = _probe_component("rag.rag_conversation_service", "get_hybrid_retriever")
     components["cache"] = _probe_component("rag.semantic_cache", "get_semantic_cache")
 
+    # 6. Langfuse 追踪（§31）
+    components["langfuse"] = _probe_langfuse()
+
     overall = STATUS_DOWN if components["database"] == STATUS_DOWN else STATUS_OK
     if any(
         c.get("status") != STATUS_OK
@@ -94,6 +97,43 @@ async def _probe_database(session_factory) -> Dict[str, Any]:
         return await asyncio.wait_for(_check(), timeout=_PROBE_TIMEOUT)
     except asyncio.TimeoutError:
         return {"status": STATUS_DOWN, "detail": f"连通性检查超时(>{_PROBE_TIMEOUT}s)"}
+
+
+def _probe_langfuse() -> Dict[str, Any]:
+    """
+    探测 Langfuse 追踪状态（§31）。
+
+    **刻意不做网络请求**：`auth_check` 的结果在 `init_langfuse` 启动时已缓存，
+    此处只读缓存。健康巡检必须轻量，不能自己成为故障源 ——
+    这与本模块「无重排推理、无大结果集查询」的既有约定一致。
+
+    状态语义：
+    - 未启用（`langfuse_enabled=False`）→ ok，且注明未启用（这是**合法配置**，不是故障）；
+    - 已启用但 `auth_ok=False` → degraded（追踪可能不上报，需人工确认凭据/网络）；
+    - 已启用但启动时未做校验（`auth_ok=None`）→ ok，注明未校验。
+
+    **不返回任何密钥。**
+    """
+    try:
+        from agent.observability import langfuse_health
+
+        snap = langfuse_health()
+    except Exception as e:
+        return {"status": "unknown", "detail": f"读取 Langfuse 观测状态失败: {str(e)[:120]}"}
+
+    if not snap.get("enabled"):
+        return {"status": STATUS_OK, "detail": "未启用（langfuse_enabled=False）"}
+
+    detail = (
+        f"env={snap.get('environment')} sample_rate={snap.get('sample_rate')} "
+        f"mask={'on' if snap.get('mask_enabled') else 'OFF'}"
+    )
+    if snap.get("mask_enabled") is False:
+        # 脱敏关闭是**高风险配置**：trace 会带业务数据出境。单独标记为 degraded 促人复核。
+        return {"status": STATUS_DEGRADED, "detail": f"{detail}；⚠️ 脱敏已关闭，请确认这是有意为之"}
+    if snap.get("auth_ok") is False:
+        return {"status": STATUS_DEGRADED, "detail": f"{detail}；启动连通性校验失败，追踪可能不上报"}
+    return {"status": STATUS_OK, "detail": detail}
 
 
 def _probe_checkpointer() -> Dict[str, Any]:

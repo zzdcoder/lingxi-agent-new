@@ -62,8 +62,10 @@ from agent.observability import (
     K_TASK_STALE_RUNNING_CLOSED,
     K_TASK_STALE_RUNNING_REJECTED,
     get_trace_id,
+    langfuse_handler,
     metrics,
     node_trace,
+    score_current_trace,
 )
 
 logger = logging.getLogger(__name__)
@@ -556,6 +558,9 @@ async def _run_task_agent_streaming(
         if translated is None:
             raise
         metrics.incr(K_TASK_RESUME_SECONDARY_INTERRUPT)
+        # §31：同步回写 score，使这些**低频但致命**的事件可按 trace 直接筛出来
+        # （只看 /metrics 总数无法回答「是哪条请求踩了坑」）
+        score_current_trace("resume.secondary_interrupt")
         logger.warning(
             f"[Agent-任务] 恢复后模型重新发起写操作，产生新的审批中断，"
             f"载荷与中断类型不匹配（已转译，不回落）: {e!r}, "
@@ -754,7 +759,7 @@ def _build_subgraph_config(
     构造内层 Agent 的运行配置：复用 db / sse_queue / trace_id / metadata / tags，
     但把 `thread_id` 换成独立命名空间，并**剔除 LangGraph 运行时内部键**（§26）。
 
-    保留 metadata 与 tags 是有意的：LangSmith 上内层 run 仍挂在本轮 trace 树下，
+    保留 metadata 与 tags 是有意的：观测平台上内层 run 仍挂在本轮 trace 树下，
     只是不再与主图共享检查点。
 
     §26 修复要点（务必保留）：`configurable` **不再整体照抄**。
@@ -777,6 +782,25 @@ def _build_subgraph_config(
     configurable["thread_id"] = thread_id
     cfg["configurable"] = configurable
     cfg["recursion_limit"] = recursion_limit
+
+    # §31：Langfuse 回调**必须随内层图显式下发**。
+    #
+    # 机制差异（务必理解，否则内层任务的 span 会整段丢失）：
+    # （原 LangSmith 方案靠 langchain-core 的全局 tracer，只要 LANGSMITH_TRACING=true
+    # 就有 trace，与 config 无关 —— 该方案已下线。）Langfuse 没有这种全局开关，回调只能经
+    # `config["callbacks"]` 传递。上面 `cfg = dict(config)` 虽然已复制顶层键，
+    # 但**前提是主图 config 里确实带了 `callbacks`**（本次改造在入口补上了）。
+    # 此处再做一次显式兜底，避免依赖「LangGraph 节点 config 是否原样透传」
+    # 这一实现细节 —— 一旦它变了，症状是「任务分支（最贵的分支）在 Langfuse 里
+    # 变成孤立根 span」，很难被立刻发现（迁移方案 §13-T2 已列为实测项）。
+    #
+    # ⚠️ 与 §26 不冲突：`callbacks` 是**顶层键**，而 §26 剔除的是
+    # `configurable` 里的 `__` / `checkpoint_` 前缀键，两者互不影响。
+    if not cfg.get("callbacks"):
+        _lf_handler = langfuse_handler()
+        if _lf_handler is not None:
+            cfg["callbacks"] = [_lf_handler]
+
     return cfg
 
 
@@ -1015,6 +1039,48 @@ async def task_agent_node(
                 _merge_tool_calls(executor, kb_executor),
             )
 
+        # ---- §29：内层悬挂中断必须**上报成外层图的中断** ----
+        #
+        # 生产实证（trace=3a361f259266412b，2026-10-15）：
+        #   用户「给我把这个用户进行逻辑删除」→ approval_mode=True →
+        #   模型**发出** update_data（答案里那句「现在提交该更新操作（将进入
+        #   人工审批流程）」就是 tool_call 之前的说明）→ HITL 中间件中断 →
+        #   日志却是「[Agent-任务] 完成: 工具调用=0 次」、
+        #   `task_execution.status=completed`、**前台一条审批帧都没收到**。
+        #
+        # 根因是 §26 的副作用：内层 `interrupt()` 的形态由「异常穿透」变为
+        # 「`result["__interrupt__"]` 返回值」，而本节点只把它收集起来就继续
+        # 往下走。后果有三层：
+        #   ① 外层图 `ainvoke` 的返回值不含 `__interrupt__`
+        #      → `api/routes/agent.py::_handle_interrupt` 不被调用
+        #      → 前台**永远收不到**审批卡片 / 追问卡片；
+        #   ② 任务被判 completed，而写操作挂在审批上、**从未执行**（静默假成功）；
+        #   ③ `approval_service` 的 F3.1（恢复后再次中断不得误报成功）/ F3.5b，
+        #      以及上面 `_absorb_reissued_interrupt` 的「不消化」分支，
+        #      全部沦为**不可达代码**。
+        #
+        # 修法：把悬挂中断重新**抛出**。外层 PregelLoop 的 `_suppress_interrupt`
+        # 会把根图的 `GraphInterrupt` 转成 `__interrupt__` 返回值
+        #（`langgraph/pregel/_loop.py:1336`），即 §26 之前「异常穿透」路径的
+        # **同一外部契约**——`_handle_interrupt`、`approval_service` 全部无需改动。
+        #
+        # 位置讲究：必须在 `_absorb_reissued_interrupt` **之后** —— 已被就地消化
+        # 的冗余中断（批准后模型原地重发）不该再弹一次卡片；残留的（reject、
+        # 或批准但无写操作成功）才是真信号，必须照旧上报给 F3.1 判失败。
+        #
+        # 收尾（审计标 running + 写操作留痕 + 向上冒泡）复用下方既有的
+        # `except GraphInterrupt` 分支，此处不重复实现。
+        pending_inner = _pending_inner_interrupts(result)
+        if pending_inner:
+            metrics.incr("agent.task.interrupt_surfaced")
+            logger.info(
+                f"[Agent-任务] 内层悬挂中断上报为外层中断: "
+                f"task_execution_id={task_execution_id}, 中断数={len(pending_inner)}, "
+                f"类型={[_classify_interrupt(i) or '未知' for i in pending_inner]}, "
+                f"trace_id={get_trace_id()}"
+            )
+            raise GraphInterrupt(pending_inner)
+
         task_answer = _extract_answer(result)
 
         # ---- §22 修复 3：澄清答案「退化」告警 ----
@@ -1152,6 +1218,8 @@ async def task_agent_node(
     except RepeatedToolCallError as e:
         # §25 P0-3：同参重复调用守卫命中（模型在用相同参数空转）。
         # 与预算耗尽的区别：这里能给**具体**的工具名与参数，用户看得懂卡在哪。
+        # §31：回写 score —— 空转是 §25 整节的根因场景，必须能按 trace 定位
+        score_current_trace("tool.repeat_call_blocked")
         metrics.incr("agent.task.repeat_call_terminated")
         logger.warning(
             f"[Agent-任务] 同参重复调用，已终止: "
@@ -1401,6 +1469,26 @@ def _interrupt_on_config() -> dict:
     return interrupt_on
 
 
+def _pending_inner_interrupts(result: Any) -> tuple:
+    """
+    §29：取出内层任务 Agent 返回结果里的**悬挂中断**（返回值形态）。
+
+    §26（`_build_subgraph_config` 剔除内部键）之后，内层 `interrupt()` 不再以
+    `GraphInterrupt` **异常**穿透，而是以 `result["__interrupt__"]` **返回值**
+    形态回来（`_run_task_agent_streaming` 已负责收集；非流式回落路径由
+    `agent.ainvoke` 直接给出）。返回值形态本身是**正确**的（§26 的前提），
+    但节点必须把它转成**外层图的中断**，否则等于把中断吞掉。
+
+    抽成纯函数是为了可测（项目约定 C3：回归必须跑生产实现）。
+
+    :param result: 内层 Agent 的返回结构（`ainvoke` / 流式合并结果）
+    :return: 悬挂中断元组；空 tuple 表示「无中断，可继续走成功路径」
+    """
+    if not isinstance(result, dict):
+        return ()
+    return tuple(result.get("__interrupt__") or ())
+
+
 def _extract_answer(result: Any) -> str:
     """从 create_agent 的返回结构中提取最终回答。"""
     messages = result.get("messages") if isinstance(result, dict) else result
@@ -1612,6 +1700,7 @@ async def _build_resume_command(agent, invoke_config: dict, resume_payload: Any)
             f"详情={mismatch}, trace_id={get_trace_id()}"
         )
         metrics.incr(K_TASK_RESUME_PAYLOAD_MISMATCH)
+        score_current_trace("resume.payload_mismatch", comment=payload_kind)
         raise ResumeMismatchError(mismatch)
 
     if len(interrupt_list) > 1:
@@ -1697,6 +1786,7 @@ def _warn_clarify_answer_without_write(
         if has_write_call:
             return
         metrics.incr(K_TASK_CLARIFY_ANSWER_NO_WRITE)
+        score_current_trace("clarify.answer_no_write")
         logger.warning(
             f"[Agent-任务] 已获得追问答案但本轮未发起任何写操作调用"
             f"（疑似把问题抛回用户）：本轮工具调用={len(calls)} 次, "
@@ -1841,6 +1931,7 @@ async def _find_running_task(
             stale = False
         if stale:
             metrics.incr(K_TASK_STALE_RUNNING_REJECTED)
+            score_current_trace("task.stale_running_rejected")
             logger.warning(
                 f"[Agent-任务] 检测到陈旧 running 记录（内层已无悬挂中断），"
                 f"拒绝复用并新建本轮任务: task_execution_id={record.id}, "

@@ -30,7 +30,10 @@ from agent.observability import (
     K_REQUEST_TOTAL,
     bind_trace_id,
     get_trace_id,
+    langfuse_handler,
     metrics,
+    new_langfuse_trace_id,
+    request_span,
     run_metadata,
     run_tags,
 )
@@ -96,6 +99,9 @@ async def _handle_interrupt(
         approval=approval_service.build_card_payload(approval),
     )
     approval_service.register_queue(approval.id, queue)
+    # §31：登记中断这一轮的 trace_id，供恢复轮续接到同一条 Langfuse trace
+    # （此刻仍在原请求上下文里，get_trace_id() 返回的是本轮 trace）
+    approval_service.register_resume_trace(approval.id, get_trace_id())
     logger.info(f"[Agent] 审批待处理: approval_id={approval.id}")
     return approval.id
 
@@ -138,6 +144,8 @@ async def _handle_clarify_interrupt(
         clarification=clarify_service.build_card_payload(clarify),
     )
     approval_service.register_queue(clarify.id, queue)
+    # §31：同审批链路，登记本轮 trace_id 供恢复轮续接
+    approval_service.register_resume_trace(clarify.id, get_trace_id())
     logger.info(f"[Agent] 追问待回答: clarify_id={clarify.id}, 问题数={len(questions)}")
     return clarify.id
 
@@ -163,8 +171,14 @@ async def agent_chat(
     :param current_user: 当前用户
     :return: SSE 流式响应
     """
-    # 阶段 4 观测：本次链路绑定 trace_id，贯穿日志 / LangSmith / 后台恢复任务
-    trace_id = bind_trace_id()
+    # 阶段 4 观测：本次链路绑定 trace_id，贯穿日志 / trace 平台 / 后台恢复任务。
+    # §31：**先**向 Langfuse 要一个 32 位 trace_id 再绑定，理由是响应头
+    # `X-Trace-Id` 在构造 StreamingResponse 时就已确定（早于 run_graph 执行），
+    # 而 span 要到 run_graph 里才开 —— 顺序反了就只能拿到自造的 16 位随机串，
+    # 与 Langfuse 里的 trace 对不上号。
+    # Langfuse 未启用时 new_langfuse_trace_id() 返回 None → bind_trace_id 内部
+    # 回落自造 ID，行为与改动前一致。
+    trace_id = bind_trace_id(new_langfuse_trace_id())
     started = time.perf_counter()
     metrics.incr(K_REQUEST_TOTAL)
     logger.info(
@@ -195,7 +209,7 @@ async def agent_chat(
             "db": db,
             "trace_id": trace_id,
         },
-        # LangSmith 检索维度：trace_id / 会话 / 用户 / 意图齐备，可与本地日志对照
+        # trace 检索维度：trace_id / 会话 / 用户 / 意图齐备，可与本地日志对照
         "recursion_limit": settings.agent_graph_recursion_limit,
         "metadata": run_metadata(
             conversation_id=chat_request.conversation_id,
@@ -204,6 +218,12 @@ async def agent_chat(
         ),
         "tags": run_tags(approval_mode=get_checkpointer() is not None),
     }
+    # §31：Langfuse 回调需**显式**下发（与 LangSmith 的全局 tracer 机制不同）。
+    # 同一份 metadata 同时含自有键与 langfuse_* 键，故两个平台可并存对账。
+    # 未启用时 handler 为 None，此时不写 callbacks 键 —— 保持与改动前逐字节一致。
+    _lf_handler = langfuse_handler()
+    if _lf_handler is not None:
+        config["callbacks"] = [_lf_handler]
 
     async def run_graph() -> None:
         """后台执行主图，异常兜底推送错误帧，结束推送 sentinel。
@@ -216,20 +236,31 @@ async def agent_chat(
         """
         pending_id = None
         try:
-            # 阶段 4 加固：主图执行整体墙钟超时兜底。
-            # 命中审批/追问中断时 ainvoke 会立即返回 __interrupt__（不阻塞），
-            # 故此处超时仅针对「非人为等待」的计算挂死场景。
-            result = await asyncio.wait_for(
-                graph.ainvoke(inputs, config),
-                timeout=settings.agent_request_timeout_seconds,
-            )
-            if isinstance(result, dict) and result.get("__interrupt__"):
-                pending_id = await _handle_interrupt(
-                    result, queue, db, current_user, chat_request.conversation_id
+            # §31：根 span **只包「图执行 + 中断落库」这一段**，**不包**下面的人类等待。
+            # 审批等待上限 7200s，若把 span 包到 wait_for_final 之后会产生
+            # 「两小时长的 span」，Langfuse 时间轴完全不可读（迁移方案 §8.3）。
+            # 人类等待时长应由业务侧以 metadata 数字表达，而不是靠 span 时长。
+            with request_span(
+                "agent_chat",
+                trace_id=trace_id,
+                session_id=chat_request.conversation_id,
+                user_id=current_user.username,
+                tags=["agent_chat"],
+            ):
+                # 阶段 4 加固：主图执行整体墙钟超时兜底。
+                # 命中审批/追问中断时 ainvoke 会立即返回 __interrupt__（不阻塞），
+                # 故此处超时仅针对「非人为等待」的计算挂死场景。
+                result = await asyncio.wait_for(
+                    graph.ainvoke(inputs, config),
+                    timeout=settings.agent_request_timeout_seconds,
                 )
-                if pending_id:
-                    # 等待人工介入完成（心跳保活）；超时后结束等待，可轮询兜底
-                    await approval_service.wait_for_final(pending_id, queue)
+                if isinstance(result, dict) and result.get("__interrupt__"):
+                    pending_id = await _handle_interrupt(
+                        result, queue, db, current_user, chat_request.conversation_id
+                    )
+            if pending_id:
+                # 等待人工介入完成（心跳保活）；超时后结束等待，可轮询兜底
+                await approval_service.wait_for_final(pending_id, queue)
         except asyncio.TimeoutError:
             metrics.incr(K_REQUEST_TIMEOUT)
             error_msg = (

@@ -4,8 +4,11 @@
 职责：
     1. 定义评估样例数据结构 EvalExample（query + ground_truth_answer + ground_truth_contexts）
     2. 提供从 JSON 文件加载评估数据集的能力
-    3. 提供将数据集上传到 LangSmith 平台的能力（使用 langsmith.Client）
-    4. 内置示例数据，便于开箱即用验证
+    3. 内置示例数据，便于开箱即用验证
+
+> §31：原「上传 / 拉取 LangSmith 数据集」的四个函数已下线，数据集**只从本地 JSON 加载**。
+> 需要远程数据集时应改用 Langfuse Dataset（Langfuse 的 `create_dataset` /
+> `create_dataset_item` / `get_dataset`，方案见迁移文档 §6.10）。
 
 设计原则：
     - 类型安全：使用 pydantic BaseModel 定义数据结构，自动校验字段
@@ -18,7 +21,7 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, List, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -144,223 +147,12 @@ def load_dataset(json_path: str | Path) -> List[EvalExample]:
     return examples
 
 
-# =============================================================================
-# LangSmith Dataset 创建
-# =============================================================================
-
-def create_langsmith_dataset(
-    examples: List[EvalExample],
-    dataset_name: str = "rag-eval-dataset",
-    description: str = "RAG 评估数据集（lingxi-agent）",
-    client: Optional[Any] = None,
-) -> Any:
-    """
-    在 LangSmith 平台创建（或复用）数据集，并写入样例。
-
-    Args:
-        examples:     EvalExample 列表。
-        dataset_name: LangSmith 数据集名称。同名数据集已存在时复用。
-        description:  数据集描述。
-        client:       可选的 langsmith.Client 实例。为 None 时自动创建。
-
-    Returns:
-        LangSmith Dataset 对象。
-
-    Raises:
-        ImportError: 未安装 langsmith 或未配置 LANGSMITH_API_KEY。
-        Exception:   LangSmith API 调用失败。
-    """
-    from langsmith import Client
-
-    ls_client = client or Client()
-
-    # 复用同名数据集，避免重复创建导致脏数据
-    try:
-        dataset = ls_client.read_dataset(dataset_name=dataset_name)
-        logger.info(f"复用已有 LangSmith 数据集: {dataset_name} (id={dataset.id})")
-    except Exception:
-        dataset = ls_client.create_dataset(
-            dataset_name=dataset_name,
-            description=description,
-        )
-        logger.info(f"创建 LangSmith 数据集: {dataset_name} (id={dataset.id})")
-
-    # 写入样例。input 为 query，output 为标准答案 + 标准上下文
-    for idx, ex in enumerate(examples, 1):
-        ls_client.create_example(
-            request_id=ex.query_id or f"eval-{idx}",
-            inputs={"query": ex.query},
-            outputs={
-                "ground_truth_answer": ex.ground_truth_answer,
-                "ground_truth_contexts": ex.ground_truth_contexts,
-            },
-            dataset_id=dataset.id,
-        )
-
-    logger.info(
-        f"LangSmith 数据集样例写入完成: {dataset_name}, 样例数: {len(examples)}"
-    )
-    return dataset
-
 
 # =============================================================================
-# 从 LangSmith 拉取数据集
+# 说明：原「LangSmith 数据集同步」四个函数已于 §31 下线。
+# 数据集现在**只从本地 JSON 加载**（见上方 load_dataset）。
+# 需要远程数据集时应改用 Langfuse Dataset（`create_dataset` / `get_dataset`）。
 # =============================================================================
-
-def fetch_dataset_from_langsmith(
-    dataset_name: str,
-    client: Optional[Any] = None,
-) -> List[EvalExample]:
-    """
-    从 LangSmith 平台拉取已有数据集，转换为 EvalExample 列表。
-
-    约定 LangSmith Example 的结构（与 create_langsmith_dataset 写入格式一致）：
-        inputs:  {"query": str}
-        outputs: {"ground_truth_answer": str, "ground_truth_contexts": List[str]}
-
-    Args:
-        dataset_name: LangSmith 数据集名称。
-        client:       可选的 langsmith.Client 实例。为 None 时自动创建。
-
-    Returns:
-        EvalExample 列表。
-
-    Raises:
-        ImportError:  未安装 langsmith。
-        LookupError:  数据集不存在。
-        ValueError:   样例字段缺失或校验失败。
-    """
-    from langsmith import Client
-
-    ls_client = client or Client()
-
-    # 读取数据集（不存在时抛出明确异常）
-    try:
-        dataset = ls_client.read_dataset(dataset_name=dataset_name)
-    except Exception as e:
-        raise LookupError(
-            f"LangSmith 数据集不存在或读取失败: {dataset_name}, 错误: {e}"
-        ) from e
-
-    logger.info(f"开始拉取 LangSmith 数据集: {dataset_name} (id={dataset.id})")
-
-    examples: List[EvalExample] = []
-    failed_count = 0
-
-    # list_examples 返回迭代器，逐条转换为 EvalExample
-    for raw_example in ls_client.list_examples(dataset_id=dataset.id):
-        try:
-            inputs = dict(raw_example.inputs or {})
-            outputs = dict(raw_example.outputs or {})
-
-            query = inputs.get("query", "")
-            gt_answer = outputs.get("ground_truth_answer", "")
-            gt_contexts = outputs.get("ground_truth_contexts", [])
-            query_id = str(raw_example.id) if hasattr(raw_example, "id") else None
-
-            example = EvalExample(
-                query=query,
-                ground_truth_answer=gt_answer,
-                ground_truth_contexts=gt_contexts if isinstance(gt_contexts, list) else [],
-                query_id=query_id,
-            )
-            examples.append(example)
-        except Exception as e:
-            failed_count += 1
-            logger.warning(
-                f"LangSmith 样例转换失败 (id={getattr(raw_example, 'id', '?')}): {e}"
-            )
-
-    if not examples:
-        raise ValueError(
-            f"LangSmith 数据集 '{dataset_name}' 拉取后无可用样例，"
-            f"失败 {failed_count} 条。请检查数据集格式是否符合约定。"
-        )
-
-    logger.info(
-        f"LangSmith 数据集拉取完成: {dataset_name}, "
-        f"成功 {len(examples)} 条, 失败 {failed_count} 条"
-    )
-    return examples
-
-
-def fetch_dataset_from_langsmith_by_id(
-    dataset_id: str,
-    client: Optional[Any] = None,
-) -> List[EvalExample]:
-    """
-    通过数据集 ID 从 LangSmith 拉取样例（备用入口，用于重名场景）。
-
-    Args:
-        dataset_id: LangSmith 数据集 UUID 字符串。
-        client:     可选的 langsmith.Client 实例。
-
-    Returns:
-        EvalExample 列表。
-    """
-    from langsmith import Client
-
-    ls_client = client or Client()
-
-    logger.info(f"开始通过 ID 拉取 LangSmith 数据集: {dataset_id}")
-
-    examples: List[EvalExample] = []
-    failed_count = 0
-
-    for raw_example in ls_client.list_examples(dataset_id=dataset_id):
-        try:
-            inputs = dict(raw_example.inputs or {})
-            outputs = dict(raw_example.outputs or {})
-
-            example = EvalExample(
-                query=inputs.get("query", ""),
-                ground_truth_answer=outputs.get("ground_truth_answer", ""),
-                ground_truth_contexts=outputs.get("ground_truth_contexts", []) or [],
-                query_id=str(raw_example.id) if hasattr(raw_example, "id") else None,
-            )
-            examples.append(example)
-        except Exception as e:
-            failed_count += 1
-            logger.warning(f"样例转换失败: {e}")
-
-    if not examples:
-        raise ValueError(
-            f"LangSmith 数据集 (id={dataset_id}) 拉取后无可用样例，"
-            f"失败 {failed_count} 条"
-        )
-
-    logger.info(
-        f"LangSmith 数据集拉取完成 (id={dataset_id}), "
-        f"成功 {len(examples)} 条, 失败 {failed_count} 条"
-    )
-    return examples
-
-
-def list_langsmith_datasets(client: Optional[Any] = None) -> List[Dict[str, Any]]:
-    """
-    列出 LangSmith 账号下所有数据集，便于查找可用数据集名称。
-
-    Args:
-        client: 可选的 langsmith.Client 实例。
-
-    Returns:
-        数据集摘要列表，每项包含 id、name、description、created_at。
-    """
-    from langsmith import Client
-
-    ls_client = client or Client()
-
-    datasets = []
-    for ds in ls_client.list_datasets():
-        datasets.append({
-            "id": str(ds.id),
-            "name": ds.name,
-            "description": getattr(ds, "description", "") or "",
-            "created_at": str(getattr(ds, "created_at", "")),
-        })
-
-    logger.info(f"LangSmith 账号下共 {len(datasets)} 个数据集")
-    return datasets
 
 
 # =============================================================================

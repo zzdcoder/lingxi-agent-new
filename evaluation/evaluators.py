@@ -21,7 +21,8 @@ RAG 评估器实现
        langchain_openai.ChatOpenAI + DashScope 兼容模式调用。
     3. 全部 async 实现，支持 asyncio.gather 并发执行多个评估器。
     4. LLM 输出解析失败时默认返回 0 分 + 错误信息，保证评估流程不中断。
-    5. 所有评估器继承 langsmith RunEvaluator，返回标准 EvaluationResult。
+    5. 所有评估器继承本模块的 `LLMJudge`，返回本地 `EvaluationResult`
+       （§31 起已去除对 langsmith 的依赖）。
 """
 
 from __future__ import annotations
@@ -31,14 +32,31 @@ import logging
 import re
 import uuid
 from abc import abstractmethod
+from types import SimpleNamespace
 from typing import Any, List, Optional, Tuple
+
+from dataclasses import dataclass
 
 from langchain_core.documents import Document
 from langchain_openai import ChatOpenAI
-from langsmith.evaluation import EvaluationResult, RunEvaluator
-from langsmith.schemas import Example, Run
 
 from core.config import settings
+
+
+@dataclass
+class EvaluationResult:
+    """
+    单条评估结果（**本地结构，不再依赖 langsmith**）。
+
+    字段与原 `langsmith.EvaluationResult` 对齐。本仓下游（`run_eval.py`）
+    只消费 `key` / `score` / `comment` 三者；`value` 保留是为了兼容既有
+    构造点（`evaluators.py` 里同时传 `score=` 与 `value=`）。
+    """
+
+    key: str
+    score: Optional[float] = None
+    value: Optional[float] = None
+    comment: Optional[str] = None
 
 logger = logging.getLogger(__name__)
 
@@ -121,7 +139,7 @@ def _find_first_hit_rank(
 # LLMJudge 基类
 # =============================================================================
 
-class LLMJudge(RunEvaluator):
+class LLMJudge:
     """
     LLM-as-Judge 基类。
 
@@ -252,32 +270,35 @@ class LLMJudge(RunEvaluator):
             )
 
     # -------------------------------------------------------------------------
-    # RunEvaluator 协议实现
+    # 取数入口（保留原协议形状，入参改为鸭子类型）
     # -------------------------------------------------------------------------
 
     def evaluate_run(
         self,
-        run: Run,
-        example: Optional[Example] = None,
+        run: Any,
+        example: Optional[Any] = None,
         evaluator_run_id: Optional[uuid.UUID] = None,
     ) -> EvaluationResult:
         """
-        同步评估入口（RunEvaluator 协议要求）。
+        同步评估入口。
 
         默认实现通过 asyncio.run 调用异步版本。
         在异步上下文中调用本方法会报错，请改用 aevaluate_run。
+
+        注：`run` / `example` 只要求具备 `.outputs` 属性（鸭子类型），
+        不再依赖 langsmith 的 `Run` / `Example` 类型。
         """
         inputs = self._extract_inputs(run, example)
         return asyncio.run(self.ajudge(**inputs))
 
     async def aevaluate_run(
         self,
-        run: Run,
-        example: Optional[Example] = None,
+        run: Any,
+        example: Optional[Any] = None,
         evaluator_run_id: Optional[uuid.UUID] = None,
     ) -> EvaluationResult:
         """
-        异步评估入口（RunEvaluator 协议）。
+        异步评估入口。
 
         从 run.outputs 与 example.outputs 中提取评估所需输入，调用 ajudge。
         """
@@ -289,10 +310,10 @@ class LLMJudge(RunEvaluator):
     # -------------------------------------------------------------------------
 
     def _extract_inputs(
-        self, run: Run, example: Optional[Example]
+        self, run: Any, example: Optional[Any]
     ) -> dict:
         """
-        从 LangSmith Run / Example 中提取评估输入。
+        从 run / example 中提取评估输入（鸭子类型，只要求 `.outputs`）。
 
         约定 run.outputs 结构：
             - 检索类：{"query": str, "retrieved_docs": List[str], ...}
@@ -722,7 +743,7 @@ REASON: <一句话说明，包含 幻觉陈述数/总陈述数>
 # 评估器分组（便于 run_eval 按模式选择）
 # =============================================================================
 
-def _make_retrieval_evaluators() -> List[RunEvaluator]:
+def _make_retrieval_evaluators() -> List[LLMJudge]:
     return [
         HitRateEvaluator(k=DEFAULT_RETRIEVAL_K),
         MRREvaluator(k=DEFAULT_RETRIEVAL_K),
@@ -730,7 +751,7 @@ def _make_retrieval_evaluators() -> List[RunEvaluator]:
     ]
 
 
-def _make_generation_evaluators() -> List[RunEvaluator]:
+def _make_generation_evaluators() -> List[LLMJudge]:
     return [
         FaithfulnessEvaluator(),
         AnswerCorrectnessEvaluator(),
@@ -739,13 +760,13 @@ def _make_generation_evaluators() -> List[RunEvaluator]:
     ]
 
 
-RETRIEVAL_EVALUATORS: List[RunEvaluator] = _make_retrieval_evaluators()
+RETRIEVAL_EVALUATORS: List[LLMJudge] = _make_retrieval_evaluators()
 """检索阶段评估器集合（3 个）。"""
 
-GENERATION_EVALUATORS: List[RunEvaluator] = _make_generation_evaluators()
+GENERATION_EVALUATORS: List[LLMJudge] = _make_generation_evaluators()
 """生成阶段评估器集合（4 个）。"""
 
-ALL_EVALUATORS: List[RunEvaluator] = RETRIEVAL_EVALUATORS + GENERATION_EVALUATORS
+ALL_EVALUATORS: List[LLMJudge] = RETRIEVAL_EVALUATORS + GENERATION_EVALUATORS
 """全链路评估器集合（7 个）。"""
 
 
@@ -754,7 +775,7 @@ ALL_EVALUATORS: List[RunEvaluator] = RETRIEVAL_EVALUATORS + GENERATION_EVALUATOR
 # =============================================================================
 
 async def run_evaluators_async(
-    evaluators: List[RunEvaluator],
+    evaluators: List[LLMJudge],
     inputs: dict,
 ) -> List[EvaluationResult]:
     """
@@ -767,14 +788,19 @@ async def run_evaluators_async(
     Returns:
         EvaluationResult 列表，顺序与 evaluators 一致。
     """
-    # 优先使用 ajudge（直接接受 dict 输入，避免构造 Run/Example 的开销）
+    # 优先使用 ajudge（直接接受 dict 输入，避免构造 run/example 的开销）
     tasks = []
     for ev in evaluators:
         if isinstance(ev, LLMJudge):
             tasks.append(ev.ajudge(**inputs))
         else:
-            # 兜底：非 LLMJudge 子类，构造空 Run/Example 调用协议方法
-            tasks.append(ev.aevaluate_run(run=Run(id=uuid.uuid4(), name="eval", inputs=inputs, outputs=inputs), example=None))
+            # 兜底：非 LLMJudge 子类，构造一个**轻量鸭子类型**对象调用协议方法。
+            # §31：原先这里 new 的是 langsmith 的 `Run(...)`，已改为 SimpleNamespace
+            # —— `_extract_inputs` 只访问 `.outputs` 属性，不需要 langsmith 类型。
+            stub = SimpleNamespace(
+                id=uuid.uuid4(), name="eval", inputs=inputs, outputs=inputs
+            )
+            tasks.append(ev.aevaluate_run(run=stub, example=None))
     results = await asyncio.gather(*tasks, return_exceptions=True)
 
     final: List[EvaluationResult] = []
