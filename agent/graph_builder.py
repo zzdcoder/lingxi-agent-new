@@ -1,18 +1,34 @@
 """
 主图组装
 
-基于 StateGraph 构建 Agent 主图：
-intent_router → 条件路由（knowledge / chat / task_agent）→ merge → finalize → END
+基于 StateGraph 构建 Agent 主图（§33 起 merge 节点已移除）：
+intent_router → 条件路由（knowledge / chat / task_agent）→ finalize → END
 
-要点：
-- route_by_intents 返回节点名**列表**时，LangGraph 在同一 superstep 并行执行多个节点（多意图并行 fan-out）；
-- merge 节点有多条入边，LangGraph 在所有前驱完成后才执行（barrier 自动汇聚）；
-- task_agent 节点采用惰性注册：任务节点模块（agent/nodes/task_node.py）尚不可用时自动跳过，
-  保证阶段 1 主图（知识库/聊天）可独立运行。
+为什么没有 merge 节点（§33 决策记录）：
+1. §27 把多意图从并行改为**串行**后，每个 superstep 只有一个前驱，barrier 语义已失效；
+2. 其 LLM 合并路径早已默认关闭（原开关 `agent_merge_llm_enabled`，§33 已连同代码删除），
+   实际只剩字符串拼接；
+3. `_recover_knowledge_branch` 在串行模式下是死代码（仅并行回滚路径需要）。
 
-**观测与加固（阶段 4，设计文档 §15）**：
+于是 merge 的 5 项子职责按性质重新分配：
+- **输出编排（拼接）** → 下移到 `finalize`（唯一的 final_response 生产点）；
+- **跨轮状态隔离** → 上移到 `intent_router` 入口清零（上游保证优于下游防御）。
+  安全性依据：`Command(resume)` 从断点继续、**不会重跑**入口节点，因此清零不会
+  误伤「并行审批中断场景下必须保留给 resume 的 rag_answer」（§17.2.4）；
+- **推送去重记账** → 下移到 SSE 队列自身（`agent.streaming.pushed_chars`）。
+  「用户已经看到过什么」是传输层的事实，不该进领域 state、更不该进 MySQL 检查点；
+- **barrier 汇聚 / LLM 合并 / recover 补跑** → 删除。
+
+`finalize` **保留**且职责加重（§33 契约节点原则）：
+它是企业级系统的「契约节点」——输入是任意形态的中间态，输出是唯一形态的终态。
+判断一段收尾逻辑该不该是图节点，看它**是否需要中断恢复后重放**：
+- 需要重放（审计落库、状态迁移）→ 必须是节点，才能跟着检查点一起 resume；
+- 不需要重放（拼字符串、去重推送）→ 不该是节点，否则白占 superstep、
+  白写一次检查点、还被 recursion_limit 计数。
+
+**观测与加固**：
 - 全部节点挂载 `agent.observability.node_trace`：记录调用量 / 耗时 / 异常，消除零日志盲区；
-- merge 汇总 LLM 补配超时（agent_merge_timeout_seconds）与有限重试，避免汇聚点挂死拖垮整条链路；
+- finalize 为**出边可达 END 的唯一汇聚点**，其异常绝不允许中断图执行（内层全部 best-effort）；
 - finalize 节点将 `final_response` / `rag_answer` 快照回写 task_execution（补齐 §8.1 审计字段）。
 """
 import logging
@@ -24,7 +40,7 @@ from langgraph.graph import StateGraph, START, END
 
 from agent.state import AgentState
 from core.config import settings
-from agent.streaming import get_sse_queue, put_content
+from agent.streaming import get_sse_queue, pushed_chars_of, put_content
 from agent.observability import (
     K_INTENT_PREFIX,
     get_trace_id,
@@ -39,10 +55,9 @@ NODE_INTENT_ROUTER = "intent_router"
 NODE_KNOWLEDGE = "knowledge"
 NODE_CHAT = "chat"
 NODE_TASK_AGENT = "task_agent"
-NODE_MERGE = "merge"
 NODE_FINALIZE = "finalize"
 
-# 拼接模式的分段标题（§27.4.1，merge 免 LLM 路径使用）
+# 拼接模式的分段标题（§27.4.1，finalize 免 LLM 路径使用）
 CONCAT_RAG_HEADER = "【知识依据】"
 CONCAT_TASK_HEADER = "【执行结果】"
 
@@ -118,6 +133,7 @@ async def intent_router_node(
                 "slash_handoff": handoff,
                 # 斜杠短路由 chat 节点输出回执（chat 写 rag_answer）
                 "executed_branches": ["knowledge"],
+                **_reset_outputs(),
                 **_cache_fields(["chat"]),
             }
         if decision.kind != KIND_NONE:
@@ -135,6 +151,7 @@ async def intent_router_node(
                 "intent_reason": result.reason,
                 "intent_confidence": result.confidence,
                 "executed_branches": _planned_branches(result.intents),
+                **_reset_outputs(),
                 **_cache_fields(result.intents),
             }
 
@@ -184,7 +201,36 @@ async def intent_router_node(
         "intent_reason": result.reason,
         "intent_confidence": result.confidence,
         "executed_branches": _planned_branches(result.intents),
+        **_reset_outputs(),
         **_cache_fields(result.intents),
+    }
+
+
+def _reset_outputs() -> dict:
+    """
+    本轮输出字段清零（§33，替代 merge 的跨轮残留隔离）。
+
+    **为什么放在入口节点**：LangGraph 检查点按 thread 累积，未执行节点的字段会
+    保留上一轮的旧值。本轮只路由 task 单分支时，上一轮的 `rag_answer` 仍在 channel
+    里，下游若按「字段非空」判定就会把无关的历史内容拼进回答（串味幻觉）。
+
+    改由入口节点每轮无条件覆盖写入 None，把「下游防御」换成「上游保证」：
+    下游（finalize）读到的业务输出字段必然是**本轮**的，判据从两处收敛到零处。
+
+    **为什么这不会误伤审批恢复**：`Command(resume=...)` 是从检查点断点继续，
+    入口节点**不会重跑**，因此并行审批中断场景下「必须保留给 resume 合并的
+    rag_answer」天然不受影响（§17.2.4 的约束继续成立）。
+
+    受 `agent_merge_cross_turn_guard` 控制：关闭时退回旧行为（不清零，
+    由 finalize 内的 executed_branches 兜底判据防御）。
+    """
+    if not getattr(settings, "agent_merge_cross_turn_guard", True):
+        return {}
+    return {
+        "rag_answer": None,
+        "task_answer": None,
+        "final_response": None,
+        "error": None,
     }
 
 
@@ -305,11 +351,11 @@ def route_by_intents(state: AgentState) -> Union[str, list[str]]:
 
     §27.3 为什么由并行改为串行：
     1. 并行时两分支各自检索知识库，任务分支看不到知识分支的产出，只能重复检索；
-    2. 并行结果必须靠一次额外的 LLM 合并（`agent_merge_timeout_seconds` 60s
-       × 重试 1 次 = 最坏 120s，且位于 DAG 必经汇聚点）；
+    2. 并行结果必须靠一次额外的 LLM 合并（原超时 60s × 重试 1 次 = 最坏 120s，
+       且位于 DAG 必经汇聚点；§33 起该路径已整体删除）；
     3. 并行审批中断会**取消**仍在执行的知识分支，恢复后需 `_recover_knowledge_branch`
        补跑（§14.2）；串行时知识分支早已落检查点，天然可用。
-    串行后 `merge` 仍按 `executed_branches` 判定（§17.2），两分支都被记为已执行。
+    串行后两分支都记为已执行（`executed_branches`），由 finalize 统一拼接。
 
     回滚：`agent_multi_intent_serial=False` 时恢复原并行 fan-out。
     """
@@ -349,12 +395,12 @@ def route_after_knowledge(state: AgentState) -> str:
 
     **判据只看意图与节点可用性，不看知识分支是否成功。** 知识分支失败
     （`rag_answer=None`，见 knowledge_node 的 except 分支）时仍必须进任务分支：
-    任务分支自带 `search_knowledge`，可以自行补检索自愈；若因失败改道 merge，
+    任务分支自带 `search_knowledge`，可以自行补检索自愈；若因失败改道 finalize，
     会**直接丢掉任务意图**（用户明确要求的数据操作不会被执行）。
 
-    非多意图（仅 knowledge_base / chat）→ 返回 merge，与串行改造前一致。
+    非多意图（仅 knowledge_base / chat）→ 返回 finalize（§33：原 merge 已移除）。
 
-    :return: 下一节点名（"task_agent" 或 "merge"）
+    :return: 下一节点名（"task_agent" 或 "finalize"）
     """
     intents = set(state.get("intents") or [])
     if (
@@ -364,7 +410,7 @@ def route_after_knowledge(state: AgentState) -> str:
     ):
         logger.info(f"[Agent-路由] 知识分支完成 -> {NODE_TASK_AGENT}（串行接力）")
         return NODE_TASK_AGENT
-    return NODE_MERGE
+    return NODE_FINALIZE
 
 
 _registered_nodes: set = set()
@@ -380,29 +426,11 @@ def _is_node_registered(name: str) -> bool:
     return name in _registered_nodes
 
 
-def _pushed_contents(rag: Optional[str], task: Optional[str]) -> list:
-    """
-    本轮分支节点**已经流式推送过**的完整内容（§27.6）。
-
-    merge 是 barrier，此处读到的 rag / task 就是各分支实际推给用户的内容
-    （task 分支推送时已按 `delivered_chars` 裁切，见 task_node §21.5），
-    且已按 `executed_branches` 过滤掉跨轮残留，因此可直接作为去重集合。
-
-    ⚠️ 本字段必须在 `AgentState` 里声明才有效 —— LangGraph 只认识 schema 声明的
-    channel，未声明字段的写入会被**静默丢弃**（不报错）。
-
-    :param rag: 知识库/聊天分支产出（本轮实际执行时）
-    :param task: 任务分支产出（本轮实际执行时）
-    :return: 已推送内容列表（保序：知识段在前）
-    """
-    return [c for c in (rag, task) if c]
-
-
 def _concat_answers(rag: str, task: str) -> str:
     """
-    拼接两段分支产出（§27.4.1，merge 的免 LLM 路径）。
+    拼接两段分支产出（§27.4.1；§33 起由 finalize 调用）。
 
-    与降级裸拼接 `f"{rag}\\n\\n{task}"` 的区别：加固定小标题，让用户分得清
+    与裸拼接 `f"{rag}\\n\\n{task}"` 的区别：加固定小标题，让用户分得清
     「依据」与「结果」；任一段缺失时退化为单段输出，不产生空标题。
 
     :param rag: 知识库分支产出
@@ -414,160 +442,6 @@ def _concat_answers(rag: str, task: str) -> str:
     if not task:
         return rag
     return f"{CONCAT_RAG_HEADER}\n{rag}\n\n{CONCAT_TASK_HEADER}\n{task}"
-
-
-@node_trace(NODE_MERGE)
-async def merge_node(
-    state: AgentState, config: RunnableConfig | None = None
-) -> dict:
-    """
-    汇总节点（barrier）：合并知识库分支（rag_answer）与任务分支（task_answer）。
-
-    策略：
-    1. 仅一个分支有结果 → 直接作为 final_response（免 LLM 调用）；
-    2. 两个分支均有结果 → LLM 合并润色（知识库结论 + 任务结果 + 综合建议）；
-    3. 分支失败/无结果 → 容错输出剩余分支结果或可读错误；
-    4. 审批恢复容错：并行（task+knowledge）场景下任务分支先触发审批中断会
-       取消仍在执行的知识分支（设计文档 §14.2），检测到知识分支结果缺失时
-       重新执行该分支，保证恢复后汇总完整。
-    """
-    rag = state.get("rag_answer")
-    task = state.get("task_answer")
-    intents = state.get("intents") or []
-
-    # ---------------------------------------------------------------------
-    # §17.2 跨轮状态隔离：按「本轮实际计划执行的分支」判定，而非「字段是否非空」。
-    #
-    # 修复前的问题（实测 17.4s 白付 + 串味幻觉）：检查点按 thread 累积，本轮只路由
-    # task 单分支时，上一轮 knowledge/chat 分支写入的 rag_answer 仍留在 channel 里，
-    # 于是 `if rag and task` 成立 → 白跑一次合并 LLM，且用的是与本轮问题**完全无关**
-    # 的历史内容（本次是上一轮的「退货流程」）。
-    #
-    # 修复方式：用入口节点每轮覆盖写入的 executed_branches 为准。历史残留被显式忽略，
-    # 但**不删除**——并行审批中断场景下 rag_answer 必须保留给 resume 合并（§17.2.4）。
-    # ---------------------------------------------------------------------
-    executed = set(state.get("executed_branches") or [])
-    if settings.agent_merge_cross_turn_guard and executed:
-        ran_kb = "knowledge" in executed
-        ran_task = "task_agent" in executed
-        if not ran_kb and rag:
-            # 本轮没跑知识库/聊天分支，却读到了非空 rag_answer —— 必为跨轮残留。
-            metrics.incr("agent.merge.stale_rag_ignored")
-            logger.warning(
-                f"[Agent-汇总] 忽略跨轮残留的 rag_answer（本轮未执行该分支）"
-                f" len={len(rag)} trace_id={get_trace_id()}"
-            )
-        if not ran_task and task:
-            metrics.incr("agent.merge.stale_task_ignored")
-            logger.warning(
-                f"[Agent-汇总] 忽略跨轮残留的 task_answer（本轮未执行该分支）"
-                f" len={len(task)} trace_id={get_trace_id()}"
-            )
-        rag = rag if ran_kb else None
-        task = task if ran_task else None
-
-    # 审批中断恢复容错：知识库分支被并行中断取消时重新执行以恢复结果。
-    #
-    # §27.3.3：**串行模式下必须禁用**。串行时知识分支在任务分支之前已经跑完，
-    # 失败就是失败；若在此处补跑，等于把「重复生成」从流程开头搬到了结尾，
-    # 而且发生在用户已看到任务结果之后，体验更差。
-    # 保留该分支仅为 `agent_multi_intent_serial=False`（并行回滚路径）服务。
-    if (
-        not rag
-        and "knowledge_base" in intents
-        and not getattr(settings, "agent_multi_intent_serial", True)
-    ):
-        rag = await _recover_knowledge_branch(state, config)
-
-    pushed = _pushed_contents(rag, task)
-
-    if rag and task:
-        # §27.4：默认走拼接（免 LLM）。
-        # 依据：注入改造完成后，知识结论已进入任务分支的上下文，两段内容高度重叠，
-        # 此时 LLM 合并做的其实主要是「去重 + 加过渡词」，性价比反转。
-        if not getattr(settings, "agent_merge_llm_enabled", False):
-            metrics.incr("agent.merge.mode.concat")
-            logger.info(
-                f"[Agent-汇总] 拼接模式（未调用 LLM）: rag={len(rag)}, task={len(task)} "
-                f"trace_id={get_trace_id()}"
-            )
-            return {
-                "final_response": _concat_answers(rag, task),
-                "pushed_contents": pushed,
-                # 拼接结果 = 两段已推内容的直接组合 → 抑制 finalize 补推
-                "final_push_suppressed": True,
-            }
-
-        metrics.incr("agent.merge.mode.llm")
-        from langchain_core.prompts import ChatPromptTemplate
-        from langchain_openai import ChatOpenAI
-        from prompt.prompt_storage import MERGE_ANSWERS_PROMPT
-
-        question = state["messages"][-1].content
-        # 超时 + 有限重试：汇聚点为 DAG 必经之路，挂死会拖垮整条链路，
-        # 期间 LLM 抖动（偶发超时/5xx）以重试自愈，重试耗尽才降级为字符串拼接。
-        attempts = max(0, settings.agent_merge_llm_retries) + 1
-        last_error: Optional[Exception] = None
-        for attempt in range(1, attempts + 1):
-            try:
-                llm = ChatOpenAI(
-                    model=state.get("model", "qwen-turbo"),
-                    openai_api_key=settings.api_key,
-                    openai_api_base="https://dashscope.aliyuncs.com/compatible-mode/v1",
-                    temperature=0.3,
-                    timeout=settings.agent_merge_timeout_seconds,
-                )
-                prompt = ChatPromptTemplate.from_messages([
-                    ("system", MERGE_ANSWERS_PROMPT),
-                    ("human", "用户问题：{question}\n知识库结论：{rag}\n任务执行结果：{task}"),
-                ])
-                resp = await (prompt | llm).ainvoke({
-                    "question": question, "rag": rag, "task": task,
-                })
-                logger.info(
-                    f"[Agent-汇总] LLM 合并完成 attempt={attempt} "
-                    f"trace_id={get_trace_id()}"
-                )
-                return {
-                    "final_response": resp.content,
-                    "pushed_contents": pushed,
-                    # LLM 产出的是**新文本**（含综合建议段），与已推两段不同 → 需补推
-                    "final_push_suppressed": False,
-                }
-            except Exception as e:
-                last_error = e
-                logger.warning(
-                    f"[Agent-汇总] LLM 合并失败 attempt={attempt}/{attempts}: {e} "
-                    f"trace_id={get_trace_id()}"
-                )
-                metrics.incr("agent.merge.llm_retry")
-        logger.warning(
-            f"[Agent-汇总] LLM 合并最终失败，回退拼接: {last_error} "
-            f"trace_id={get_trace_id()}"
-        )
-        # §27.6：降级拼接同样是「两段已推内容的组合」→ 一并抑制补推，
-        # 否则 LLM 抖动时会退化成「用户看两遍」。
-        return {
-            "final_response": _concat_answers(rag, task),
-            "pushed_contents": pushed,
-            "final_push_suppressed": True,
-        }
-
-    metrics.incr("agent.merge.mode.passthrough")
-    logger.info(
-        f"[Agent-汇总] 单分支结果透传: 有知识库={bool(rag)}, 有任务={bool(task)} "
-        f"本轮分支={sorted(executed) if executed else '未知'} "
-        f"trace_id={get_trace_id()}"
-    )
-    # §27.6：单分支时 final_response 来自唯一已推过的分支内容（或兜底文案）：
-    # - 命中分支内容 → 已推过，抑制补推；
-    # - 落到「暂无可用结果」兜底文案 → 是**新文本**，必须补推（让用户看到失败原因）。
-    fallback = rag or task
-    return {
-        "final_response": fallback or "暂无可用结果",
-        "pushed_contents": pushed,
-        "final_push_suppressed": bool(fallback),
-    }
 
 
 async def _recover_knowledge_branch(
@@ -601,104 +475,123 @@ async def finalize_node(
     state: AgentState, config: RunnableConfig | None = None
 ) -> dict:
     """
-    收尾节点：保证 final_response 产出，并将结果快照回写任务审计记录。
+    收尾节点（§33 **契约节点**）：产出 final_response、回写审计快照、必要时补推。
 
-    落库内容（设计文档 §8.1）：
-    - `result`：final_response（含 merge 合并润色结果）；
-    - `rag_answer`：知识库分支产出（并行场景快照，供审计/回溯）。
+    它是本图**唯一可达 END 的汇聚点**，也是唯一允许产出 final_response 的地方。
+    三段职责，顺序固定：
+    1. **输出编排**：分支未产出 final_response 时用 `_concat_answers` 拼接
+       （这是原 merge 节点唯一有效的职责，§27.4.1）；
+    2. **审计快照**：final_response / rag_answer 回写 task_execution（§8.1）；
+    3. **终态兜底 + 补推**：任何分支失败都不允许空返回。
 
-    说明：知识库/聊天单分支路由时不创建任务记录，此处自然跳过，不报错。
+    **为什么这三件事必须在图内、而不能上移到 API 层**：它们需要「中断恢复后重放」。
+    审批恢复走 `Command(resume=...)` 从断点继续，只有图内节点会跟着检查点一起
+    重放；若搬到 `run_graph()` 的 finally，恢复路径必须自己再实现一遍
+    （现状 `approval_service` 已有一份重复收尾，再加一份就是第三份）。
 
-    §20 F2.4：补推 final_response。
-    各分支节点都会在自己结束时推一次内容，但**合并后的最终回答只在这里产生**
-    （merge 节点产出 final_response，但原实现不推送）。并行双意图场景下，
-    用户看到的是 knowledge + task 两段原始内容，缺少「综合建议」这一段；
-    某些降级路径（分支静默失败、error 兜底）更是**一条内容都不会推**，
-    前端只能等到 done 事件，界面上一片空白。此处按开关统一补推一次。
-
-    §27.6 去重（本次修复，三重失效全部堵上）：
-    1. `pushed_contents` 在 `AgentState` 中**声明**（否则写入被静默丢弃）；
-    2. 由 `merge_node` 每轮覆盖写入（单点写，避免并行写冲突）；
-    3. 本节点据此跳过补推，并在 merge 标记 `final_push_suppressed` 时整体跳过。
-    - `final_push_suppressed=True`（拼接/降级拼接）：final_response 就是两段已推内容的
-      直接组合，补推必然重复 → 跳过；
-    - 兜底文案（无 final_response 的 error 分支）：是用户唯一能看到失败原因的机会
-      → **不受抑制标记影响**，照常推送。
+    去重判据（§33，替代原 `pushed_contents` / `final_push_suppressed` 机制）：
+    读 SSE 队列自身的 `pushed_chars` 计数 ——「用户已经看到过什么」是**传输层事实**，
+    不该进领域 state，更不该落 MySQL 检查点（历史上那套机制「三重失效」正是
+    跨层耦合的必然症状）。计数为 0 才补推，保证：
+    - 分支已推过内容 → 拼接结果/单段结果都是已推内容的组合 → 不重复推；
+    - 分支一条都没推出来（静默失败 / error 兜底）→ 补推兜底文案，用户才看得到原因。
     """
-    # 审计快照回写（best-effort：失败仅告警，不影响响应产出）
-    await _persist_final_snapshot(config, state)
+    intents = set(state.get("intents") or [])
+    rag = state.get("rag_answer")
+    task = state.get("task_answer")
 
-    final = state.get("final_response")
+    # ---- 0. 跨轮残留兜底过滤（§17.2 → §33） ----
+    # 主防线是入口节点的 `_reset_outputs()` 清零；这里是**唯一**的第二道判据，
+    # 用于两种场景：① `agent_merge_cross_turn_guard=False` 关掉入口清零；
+    # ② 任何绕过入口的路径（例如手工 `aupdate_state`）。
+    #
+    # 判据：`executed_branches` 为空视为「未知」→ 放行（保守，避免拦掉真实结果）。
+    # 过滤结果**就地传给** `_persist_final_snapshot`，全流程只有这一处判据。
+    executed = set(state.get("executed_branches") or [])
+    if getattr(settings, "agent_merge_cross_turn_guard", True) and executed:
+        if "knowledge" not in executed:
+            if rag:
+                metrics.incr("agent.finalize.stale_rag_ignored")
+                logger.warning(
+                    f"[Agent-收尾] 忽略跨轮残留的 rag_answer（本轮未执行该分支）"
+                    f" len={len(rag)} trace_id={get_trace_id()}"
+                )
+            rag = None
+        if "task_agent" not in executed:
+            if task:
+                metrics.incr("agent.finalize.stale_task_ignored")
+                logger.warning(
+                    f"[Agent-收尾] 忽略跨轮残留的 task_answer（本轮未执行该分支）"
+                    f" len={len(task)} trace_id={get_trace_id()}"
+                )
+            task = None
+
+    # 审批中断恢复容错（**仅并行回滚路径** `agent_multi_intent_serial=False`）：
+    # 知识分支被并行中断取消时补跑。§27.3.3：串行模式下必须禁用——串行时知识
+    # 分支早已跑完，在此补跑等于把「重复生成」搬到用户已看到任务结果之后。
+    if (
+        not rag
+        and "knowledge_base" in intents
+        and not getattr(settings, "agent_multi_intent_serial", True)
+    ):
+        rag = await _recover_knowledge_branch(state, config)
+
+    # ---- 1. 输出编排（原 merge 的拼接职责） ----
+    # **不读** `state["final_response"]`：本节点是它唯一的生产者（全仓无其他写入点），
+    # 唯一可能读到的非空值就是**检查点里上一轮的残留**——那正好是 §17.2 要防的串味。
+    # 拼接源只有本轮已过滤的 rag / task，判据因此闭合。
+    final = _concat_answers(rag or "", task or "")
+    metrics.incr(
+        "agent.finalize.mode.concat" if (rag and task) else "agent.finalize.mode.passthrough"
+    )
+
+    # ---- 2. 审计快照（best-effort；置于补推之前 —— 合规优先于展示） ----
+    # 传入已过滤的 rag，函数内不再重复判一次（旧实现两处各判一遍，判据会漂移）。
+    await _persist_final_snapshot(config, state, final, rag)
+
+    # ---- 3. 终态兜底 + 补推 ----
     if not final:
         error = state.get("error")
         final = f"处理失败：{error}" if error else "暂无可用结果"
         logger.info(
-            f"[Agent-收尾] 无 final_response，兜底输出 error={state.get('error')} "
+            f"[Agent-收尾] 无任何分支产出，兜底输出 error={error} "
             f"trace_id={get_trace_id()}"
         )
-        # 兜底文案同样需要推送 —— 这是用户唯一能看到失败原因的机会
-        await _push_final_response(config, final, state)
-        return {"final_response": final}
 
-    if state.get("final_push_suppressed"):
-        metrics.incr("agent.finalize.push_suppressed")
-        logger.info(
-            f"[Agent-收尾] final_response 由已推内容拼接而成，跳过补推 "
-            f"len={len(final)} trace_id={get_trace_id()}"
-        )
-        return {}
-
-    await _push_final_response(config, final, state)
-    return {}
-
-
-def _already_pushed_branches(state: AgentState) -> set[str]:
-    """
-    收集本轮**已由分支节点推送过**的内容（用于 finalize 去重）。
-
-    §27.6 修复：本函数此前是**死代码**（全仓无调用点），且其数据来源
-    `state["pushed_contents"]` 未在 `AgentState` 中声明 —— 而 LangGraph 对未声明
-    字段的写入是**静默丢弃**的，因此 `task_node` 写了也没用。两处叠加导致
-    §20 F2.4 宣称的去重机制从未生效。现在由 `merge_node` 每轮覆盖写入该字段，
-    并在 `_push_final_response` 中真正参与判定。
-
-    按 strip 后的文本比对；字段缺失/类型异常时返回空集，退化为「总是补推」
-    —— 宁可多推一次，也不要让用户什么都看不到。
-    """
-    pushed = state.get("pushed_contents")
-    if not isinstance(pushed, (list, tuple, set)):
-        return set()
-    return {str(c).strip() for c in pushed if c}
+    await _push_final_response(config, final)
+    # 显式回写 final_response：不再依赖「merge 写过、finalize 不写就沿用」这种
+    # 隐式检查点累积约定（那种约定在 schema 变更时会静默失效）。
+    return {"final_response": final}
 
 
 async def _push_final_response(
-    config: RunnableConfig | None, content: str, state: AgentState | None = None
+    config: RunnableConfig | None, content: str
 ) -> None:
     """
-    补推最终回答（§20 F2.4 / §27.6，best-effort）。
+    补推最终回答（§20 F2.4 / §33，best-effort）。
 
-    开关 `agent_push_final_response` 关闭时直接返回（逐字节回到改动前行为）。
+    开关 `agent_push_final_response` 关闭时直接返回。
 
-    去重判据（§27.6）：`content` 与分支节点已推内容相同时不推，避免用户把
-    同一段文字看两遍。`state` 为 None 时跳过去重（老调用点兼容）。
+    去重判据（§33）：SSE 队列上已有正文推送（`pushed_chars > 0`）就跳过，
+    避免用户把同一段文字看两遍。这个计数跨分支、跨恢复轮累积，恰好等于
+    「用户在本轮/本次审批流程里已经看到多少正文」。
 
     :param config: 运行配置（取 sse_queue）
     :param content: 待补推内容
-    :param state: 图状态（用于读取已推内容集合）
     """
     if not content:
         return
     if not getattr(settings, "agent_push_final_response", True):
         return
-    if state is not None and content.strip() in _already_pushed_branches(state):
-        metrics.incr("agent.finalize.push_skipped_duplicate")
-        logger.info(
-            f"[Agent-收尾] final_response 与已推内容重复，跳过补推 "
-            f"len={len(content)} trace_id={get_trace_id()}"
-        )
-        return
     queue = get_sse_queue(config)
     if queue is None:
+        return
+    if pushed_chars_of(queue) > 0:
+        metrics.incr("agent.finalize.push_skipped_duplicate")
+        logger.info(
+            f"[Agent-收尾] 分支已推送过内容，跳过补推 "
+            f"len={len(content)} trace_id={get_trace_id()}"
+        )
         return
     try:
         await put_content(queue, content, branch="final")
@@ -708,13 +601,22 @@ async def _push_final_response(
 
 
 async def _persist_final_snapshot(
-    config: RunnableConfig | None, state: AgentState
+    config: RunnableConfig | None,
+    state: AgentState,
+    final: Optional[str] = None,
+    rag: Optional[str] = None,
 ) -> None:
     """
     将最终回答与知识库分支快照写入 task_execution（补齐审计字段）。
 
     定位策略：优先使用状态中的 task_execution_id；缺失时取该会话最近一条
     running 记录（任务分支已在其中写 tool_calls / task_answer）。
+
+    :param final: 本轮最终回答。§33 起由 `finalize_node` 显式传入，不再读
+                  `state["final_response"]` —— 该字段在移除 merge 后不一定已被写入，
+                  若继续读 state 会出现「落库值为 None」的静默失败。
+    :param rag: **已按 executed_branches 过滤过**的知识库产出（§33）。由调用方
+                传入而非本函数读 state，保证全流程只有一处跨轮判据、不会漂移。
     """
     db = (config or {}).get("configurable", {}).get("db") if config else None
     if db is None:
@@ -742,35 +644,18 @@ async def _persist_final_snapshot(
         record = result.scalars().first()
         if record is None:
             return
-        if state.get("final_response"):
-            record.result = state["final_response"]
+        final_text = final if final is not None else state.get("final_response")
+        if final_text:
+            record.result = final_text
 
         # ------------------------------------------------------------------
-        # §25 P2-2：rag_answer 只在「本轮真的跑过知识库分支」时才回写。
-        #
-        # merge_node 已按 executed_branches 把跨轮残留的 rag_answer 判为无效并
-        # 置空（§17.2），但本函数读的是**未经 merge 清洗的原始 state** ——
-        # 于是上一轮知识库分支的答案被写进了本轮 task_execution.rag_answer，
-        # 审计里出现「本轮任务是删除用户，rag_answer 却是退货流程」的串味记录，
-        # 复盘时极易误判「任务分支也回答了知识库问题」。
-        #
-        # 判据与 merge_node 完全对齐：`executed_branches` 为空时视为「未知」，
-        # 按放行处理（保守，避免拦掉真实结果）。
+        # §33：rag 由调用方传入，且**已在 `finalize_node` 内按 executed_branches
+        # 过滤过一次**。此处不再判第二次 —— 旧实现 merge 与 finalize 各判一遍，
+        # 两处实现一旦漂移，审计里就会出现「本轮任务是删除用户，rag_answer 却是
+        # 上一轮退货流程」的串味记录，复盘时极易误判「任务分支也回答了知识库问题」。
         # ------------------------------------------------------------------
-        executed = set(state.get("executed_branches") or [])
-        stale_rag = bool(
-            settings.agent_merge_cross_turn_guard
-            and executed
-            and "knowledge" not in executed
-        )
-        if stale_rag and state.get("rag_answer"):
-            metrics.incr("agent.finalize.stale_rag_skipped")
-            logger.warning(
-                f"[Agent-收尾] 跳过回写跨轮残留的 rag_answer（本轮未执行知识库分支）"
-                f" len={len(state['rag_answer'])} trace_id={get_trace_id()}"
-            )
-        if state.get("rag_answer") and not stale_rag:
-            record.rag_answer = state["rag_answer"]
+        if rag:
+            record.rag_answer = rag
         await db.commit()
         logger.debug(f"[Agent-收尾] 审计快照已回写: task_id={record.id}")
     except Exception as e:
@@ -808,7 +693,6 @@ def build_graph(checkpointer=None):
         g.add_node(NODE_TASK_AGENT, nodes[NODE_TASK_AGENT])
         _register_node(NODE_TASK_AGENT)
 
-    g.add_node(NODE_MERGE, merge_node)
     g.add_node(NODE_FINALIZE, finalize_node)
 
     g.add_edge(START, NODE_INTENT_ROUTER)
@@ -823,21 +707,21 @@ def build_graph(checkpointer=None):
         path_map[NODE_CHAT] = NODE_CHAT
     g.add_conditional_edges(NODE_INTENT_ROUTER, route_by_intents, path_map)
 
-    # §27.3.2：知识分支的出边改为**条件边** —— 多意图串行时由它接力进任务分支。
+    # §27.3.2：知识分支的出边为**条件边** —— 多意图串行时由它接力进任务分支。
     # ⚠️ 不能再对同一节点同时添加固定边与条件边（LangGraph 视为重复边）。
     # 判据见 `route_after_knowledge`：只看意图，不看知识分支成败（失败也必须进任务自愈）。
     if _is_node_registered(NODE_KNOWLEDGE):
-        kb_map = {NODE_MERGE: NODE_MERGE}
+        kb_map = {NODE_FINALIZE: NODE_FINALIZE}
         if _is_node_registered(NODE_TASK_AGENT):
             kb_map[NODE_TASK_AGENT] = NODE_TASK_AGENT
         g.add_conditional_edges(NODE_KNOWLEDGE, route_after_knowledge, kb_map)
 
-    # 其余分支统一汇入 merge（barrier）
+    # §33：分支直接汇入 finalize（原 merge barrier 已移除）。
+    # 单意图路径下 finalize 的入边唯一；多意图串行路径下由 task_agent → finalize。
     for name in (NODE_CHAT, NODE_TASK_AGENT):
         if _is_node_registered(name):
-            g.add_edge(name, NODE_MERGE)
+            g.add_edge(name, NODE_FINALIZE)
 
-    g.add_edge(NODE_MERGE, NODE_FINALIZE)
     g.add_edge(NODE_FINALIZE, END)
 
     return g.compile(checkpointer=checkpointer)

@@ -7,6 +7,8 @@
 
 from models.file_model import UploadedFile
 from models.file_schema import AttachmentCreate, AttachmentOut
+from models.document_model import KnowledgeDocument
+from models.segment_model import DocumentSegment
 from models.user_model import User
 from models.user_schema import UserRegister, UserLogin, UserOut, Token, CaptchaResponse
 from models.task_model import TaskExecution
@@ -14,7 +16,8 @@ from models.approval_model import ApprovalRequest
 from models.tool_model import ToolRegistry, ToolStatus, ToolCircuitState
 
 __all__ = [
-    "UploadedFile", "AttachmentCreate", "AttachmentOut",
+    "UploadedFile", "AttachmentCreate", "AttachmentOut", "KnowledgeDocument",
+    "DocumentSegment",
     "User", "UserRegister", "UserLogin", "UserOut", "Token", "CaptchaResponse",
     "TaskExecution", "ApprovalRequest",
     "ToolRegistry", "ToolStatus", "ToolCircuitState",

@@ -24,6 +24,7 @@ from api.routes import attachments
 from api.routes import auth
 from api.routes import metadata
 from api.routes import file_process
+from api.routes import knowledge
 from api.routes import conversation
 from api.routes import cache as cache_routes
 from api.routes import agent as agent_routes
@@ -319,6 +320,7 @@ app.include_router(attachments.router, prefix="/api")
 app.include_router(auth.router, prefix="/api")
 app.include_router(metadata.router, prefix="/api")
 app.include_router(file_process.router, prefix="/api")
+app.include_router(knowledge.router, prefix="/api")
 app.include_router(conversation.router, prefix="/api")
 app.include_router(cache_routes.router, prefix="/api")
 app.include_router(agent_routes.router, prefix="/api")

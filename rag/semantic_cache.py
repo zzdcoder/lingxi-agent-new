@@ -71,6 +71,7 @@ class CacheEntry:
     intent: Optional[str] = None        # 产生该答案时的意图
     kb_version: Optional[str] = None    # 知识库内容版本
     entity_tags: List[str] = field(default_factory=list)  # 实体标签（P1 定向失效用）
+    sources: List[dict] = field(default_factory=list)     # 引用来源（§34 P3，随答案一起缓存）
 
 
 # =============================================================================
@@ -705,6 +706,7 @@ class SemanticCache:
             intent=payload.get("intent"),
             kb_version=payload.get("kb_version"),
             entity_tags=list(payload.get("entity_tags") or []),
+            sources=list(payload.get("sources") or []),
         )
         logger.info(
             f"语义缓存命中: score={score:.4f}, "
@@ -731,6 +733,7 @@ class SemanticCache:
         prompt_version: Optional[str] = None,
         entity_tags: Optional[List[str]] = None,
         ttl_class: Optional[int] = None,
+        sources: Optional[List[dict]] = None,
     ) -> None:
         """
         将问答对写入语义缓存（§18：带上全部缓存维度）。
@@ -765,7 +768,13 @@ class SemanticCache:
         await self._write(
             query=query,
             query_embedding=query_embedding,
-            extra_payload={"answer": answer, "context_preview": context_preview},
+            extra_payload={
+                "answer": answer,
+                "context_preview": context_preview,
+                # §34 P3：引用跟着答案走，命中缓存时前端仍能展示来源。
+                # 不存全文，只存 build_sources 已裁剪过的条目（≤8 条、摘要 120 字）。
+                "sources": list(sources or []),
+            },
             login_username=login_username,
             dims={
                 "intent": intent,

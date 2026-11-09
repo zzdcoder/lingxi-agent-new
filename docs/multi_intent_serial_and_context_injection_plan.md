@@ -3,6 +3,19 @@
 > 对应主设计文档 `lingxi_agent_langgraph_redesign.md` 的后续项（该文档已至 §26）。
 > 本方案为独立文档，内部使用 §1~§11 编号。
 > 结论来源：2026-09-22 / 09-23 / 09-29 的代码核对与线上 trace 分析。
+>
+> ⚠️ **§33 变更（2026-10-22）：本文档描述的 `merge` 节点已被移除，阅读时请以本条为准。**
+> 主图现为 `intent_router → 条件路由 → finalize → END`（少一个 superstep）。
+> - **拼接**（本文 §5）迁移到 `finalize_node`，逻辑不变（仍是 `_concat_answers`）；
+> - **跨轮隔离**（§4）主防线从 merge 的按分支判定，上移到 `intent_router._reset_outputs()`
+>   的每轮清零；`finalize` 内保留唯一一处兜底判据（过滤结果直接传给审计回写，
+>   不再两处各判一遍）；
+> - **推送去重**（§6）判据从 `AgentState.pushed_contents` / `final_push_suppressed`
+>   改为 SSE 队列自身的 `pushed_chars` 计数（表现层状态回归传输层）；
+> - **LLM 合并**整段删除，`agent_merge_llm_enabled` / `agent_merge_timeout_seconds` /
+>   `agent_merge_llm_retries` 三个配置项一并移除（`extra="ignore"`，旧 .env 不报错）。
+>
+> 本文档其余章节保留**改造当时**的原貌，用于追溯决策依据，不再逐条回改。
 
 ---
 

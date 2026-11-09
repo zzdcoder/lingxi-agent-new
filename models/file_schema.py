@@ -3,7 +3,9 @@
 
 用于 API 请求校验与响应序列化
 """
-from pydantic import BaseModel, Field, ConfigDict
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field, ConfigDict, model_validator
 from datetime import datetime
 
 
@@ -31,6 +33,31 @@ class AttachmentOut(BaseModel):
     created_at: datetime
 
 
+class ParentChunkConfig(BaseModel):
+    """父块切分配置（§34）
+
+    父块只承担「上下文」，不参与向量检索的排序，因此可以比子块大得多。
+    """
+
+    mode: Literal["paragraph", "full"] = Field(
+        default="paragraph",
+        description="paragraph=按分隔符切段；full=整篇作为父块（超 parent_full_max_chars 时退化为按长度切）",
+    )
+    delimiter: str = Field(default="\n\n", description="父块分隔符（支持 \\n 等转义字面量）")
+    max_length: int = Field(default=2000, ge=100, le=50000, description="父块最大字符数")
+
+
+class ChildChunkConfig(BaseModel):
+    """子块切分配置（§34）
+
+    子块是**检索单元**：越小越聚焦，重排精度越高；父块负责把上下文补回来。
+    """
+
+    delimiter: str = Field(default="\n", description="子块分隔符（支持 \\n 等转义字面量）")
+    max_length: int = Field(default=350, ge=50, le=10000, description="子块最大字符数")
+    overlap: int = Field(default=50, ge=0, description="子块重叠字符数")
+
+
 class FileDDLAndSplitInput(BaseModel):
     """
     文件处理清洗请求参数
@@ -46,6 +73,45 @@ class FileDDLAndSplitInput(BaseModel):
     metadata_list: list[dict] = Field(default=[], description="元数据")
     auth_option: str = Field(description="权限设置")
     belong_demain: list[str] = Field(default=[], description="所属领域")
+    # §34：分段模式。默认 general 保证老前端（不带该字段）行为完全不变。
+    segment_mode: Literal["general", "parent_child"] = Field(
+        default="general", description="分段模式：general=单层定长切分；parent_child=父子两层切分"
+    )
+    parent_config: Optional[ParentChunkConfig] = Field(
+        default=None, description="父子模式下的父块配置（缺省用默认值）"
+    )
+    child_config: Optional[ChildChunkConfig] = Field(
+        default=None, description="父子模式下的子块配置（缺省用默认值）"
+    )
+
+    @model_validator(mode="after")
+    def _fill_and_check_parent_child(self):
+        """父子模式的参数校验与默认值填充。
+
+        为什么要在 schema 层拒绝而不是在切分器里静默修正：
+        子块 ≥ 父块时「回填父块」完全没有意义（父块不比子块多任何上下文），
+        这类参数错误如果被静默吞掉，用户只会看到「父子分段没效果」而无从排查。
+        """
+        if self.segment_mode != "parent_child":
+            return self
+
+        parent = self.parent_config or ParentChunkConfig()
+        child = self.child_config or ChildChunkConfig()
+
+        if child.max_length * 2 > parent.max_length:
+            raise ValueError(
+                f"子块大小不得超过父块大小的一半：child.max_length={child.max_length}, "
+                f"parent.max_length={parent.max_length}"
+            )
+        if child.overlap >= child.max_length:
+            raise ValueError(
+                f"子块重叠必须小于子块大小：overlap={child.overlap}, max_length={child.max_length}"
+            )
+
+        self.parent_config = parent
+        self.child_config = child
+        return self
+
 
 
 class ChunkResult(BaseModel):

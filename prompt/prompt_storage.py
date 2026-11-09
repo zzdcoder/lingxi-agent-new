@@ -24,11 +24,16 @@ RAG_SYSTEM_PROMPT_WITH_CONTEXT = """你是一个专业的智能助手。基于�
 检索到的相关知识：
 {context}
 
+用户当前意图：
+{intents}
+
 回答要求：
 1. 优先基于检索到的内容回答
 2. 如果检索内容不足以回答问题，可以补充你的知识
 3. 回答要准确、简洁、有条理
-4. 如果不确定，请诚实地告诉用户"""
+4. 如果不确定，请诚实地告诉用户
+5. 如果用户的意图里面存在task时你最终输出时不用输出你无法处理xxx任务，只需要输出知识库内容就行
+"""
 
 RAG_SYSTEM_PROMPT_WITHOUT_CONTEXT = """你是一个专业的智能助手。请根据用户的提问提供准确、有帮助的回答。
 
@@ -36,6 +41,54 @@ RAG_SYSTEM_PROMPT_WITHOUT_CONTEXT = """你是一个专业的智能助手。请�
 1. 回答要准确、简洁、有条理
 2. 如果不确定，请诚实地告诉用户
 3. 必要时可以举例说明"""
+
+
+# -----------------------------------------------------------------------------
+# `{intents}` 占位符的渲染入口
+#
+# `RAG_SYSTEM_PROMPT_WITH_CONTEXT` 里同时有 `{context}` 和 `{intents}` 两个
+# 占位符。`ChatPromptTemplate` 用的是 f-string 模板，**占位符不会自动填充**：
+# 链输入的 inputs 里少给任何一个，`format_messages` 就抛 `KeyError: 'intents'`
+# —— 表现为知识库问答整体失败（knowledge_node 外层 except 捕获后
+# `rag_answer=None` → 前端「处理失败」），而不是只丢掉一句话。
+#
+# 因此所有调用 `RAG_SYSTEM_PROMPT_WITH_CONTEXT` 的链路（Agent 图的 knowledge
+# 节点、`/rag` 纯知识库接口）都**必须**走这里的 `format_intents_for_prompt`，
+# 不要各自手拼字符串。
+# -----------------------------------------------------------------------------
+
+_INTENT_DISPLAY = {
+    "knowledge_base": "知识库问答",
+    "task": "数据库任务执行",
+    "chat": "普通对话",
+}
+
+
+def format_intents_for_prompt(intents) -> str:
+    """
+    把 `state["intents"]` 渲染成给模型看的意图文案。
+
+    :param intents: 意图列表（如 `["knowledge_base", "task"]`），或单个字符串，
+                    缺省 / 空列表时返回「普通对话」
+    :return: 中文顿号分隔的意图文案，如「知识库问答、数据库任务执行」
+
+    去重且保序：多意图串行场景下 `intents` 可能被上游重复写入，
+    重复项会让模型误判「同一件事要做两遍」。
+    """
+    if not intents:
+        return "普通对话"
+    if isinstance(intents, str):
+        intents = [intents]
+
+    seen: set = set()
+    names: list = []
+    for item in intents:
+        key = str(item)
+        if key in seen:
+            continue
+        seen.add(key)
+        names.append(_INTENT_DISPLAY.get(key, key))
+    return "、".join(names) or "普通对话"
 
 
 # =============================================================================

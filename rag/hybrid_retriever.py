@@ -41,9 +41,9 @@ from qdrant_client import QdrantClient
 from agent.observability import mark_current_span, traced
 from core.config import settings
 from qdrant_client.http.models import Filter
-from qdrant_client.models import SparseVector
+from qdrant_client.models import FieldCondition, MatchValue, SparseVector
 
-from embeddings.embedding_deal import SPARSE_VECTOR_NAME
+from embeddings.embedding_deal import SPARSE_VECTOR_NAME, point_id_of
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +89,208 @@ def _compute_doc_id(doc: Document, key: str = "chunk_id") -> str:
         return str(doc.metadata[key])
     # MD5 生成 32 位十六进制字符串，足够唯一且长度固定
     return hashlib.md5(doc.page_content.encode("utf-8")).hexdigest()
+
+
+# =============================================================================
+# §34：父子检索（子块召回 / 父块回填）
+# =============================================================================
+
+PARENT_FLAG_KEY = "metadata.is_parent"
+"""父块标记字段。写入侧（text_splitter.split_parent_child）打在 metadata 里，
+检索侧据此把父块排除出候选集、并反过来按 parent_id 回填。"""
+
+# §38：块级禁用标记。写入侧默认**不打这个字段**（只有被人工禁用过的块才写
+# `chunk_enabled=False`），因此过滤必须用 must_not —— 用 `must: ==True` 会让
+# 全量历史数据瞬间检索不到（和 is_parent 同一个坑，见 _exclude_parent_points）。
+CHUNK_ENABLED_KEY = "metadata.chunk_enabled"
+
+# §38：gold chunk 标记
+GOLD_FLAG_KEY = "metadata.is_gold"
+
+
+def _exclude_disabled_chunks(filter_obj: Optional[Filter]) -> Filter:
+    """给检索过滤条件追加「排除被人工禁用的块」（§38）。
+
+    与 `_exclude_parent_points` 同一套写法，理由也一样：
+
+    - **必须 must_not**：绝大多数块没有 `chunk_enabled` 字段（只有被禁用过的才写），
+      用 `must: chunk_enabled == True` 会把它们全部排除 —— 表现为"启用禁用功能上线后，
+      知识库突然什么都搜不到"，且不报错。
+    - must_not 与权限 should 是 AND 关系，追加后不会放宽权限。
+
+    为什么不用"检索后过滤"：那是在 top_k 之后丢弃，
+    一个文档禁用了几十个块时，最终可能只剩两三条结果，而且用户完全不知道少了。
+    在 Qdrant 过滤阶段排除，是**真正把位置让给其它块**。
+    """
+    cond = FieldCondition(key=CHUNK_ENABLED_KEY, match=MatchValue(value=False))
+    if filter_obj is None:
+        return Filter(must_not=[cond])
+
+    kwargs: Dict[str, Any] = {"must_not": list(filter_obj.must_not or []) + [cond]}
+    if filter_obj.must:
+        kwargs["must"] = list(filter_obj.must)
+    if filter_obj.should:
+        kwargs["should"] = list(filter_obj.should)
+    if filter_obj.min_should:
+        kwargs["min_should"] = filter_obj.min_should
+    return Filter(**kwargs)
+
+
+def _apply_gold_promotion(
+    docs: List[Document], max_promote: int
+) -> List[Document]:
+    """把 gold chunk 在**已召回的候选内部**小幅上移（§38）。
+
+    为什么是「有界上移」而不是加权求和：
+
+    - 加权需要拿到每一路的原始分数，而 RRF 融合后的分数尺度与 reranker 的
+      0~1 尺度不同，同一个权重在两套链路里的效果完全不一样 —— 调好了一套，
+      另一套就坏了。
+    - 「最多上移 N 位」与分数尺度无关，且**不会把不相关的 gold 块拽进结果**：
+      它只能在已经召回的候选里调整顺序，召回集合一个都不变。
+
+    因此这个改动无法影响召回率，最多影响同一批候选的相对顺序。
+    `max_promote <= 0` 时原样返回（彻底关闭）。
+    """
+    if max_promote <= 0 or not docs:
+        return docs
+
+    result = list(docs)
+    moved = 0
+    for index in range(len(result)):
+        meta = getattr(result[index], "metadata", None) or {}
+        if not meta.get("is_gold"):
+            continue
+        target = max(0, index - max_promote)
+        if target < index:
+            result.insert(target, result.pop(index))
+            moved += 1
+    if moved:
+        logger.info(f"[§38] gold 片段上移 {moved} 条（上限 {max_promote} 位）")
+    return result
+
+
+def _exclude_parent_points(filter_obj: Optional[Filter]) -> Filter:
+    """给检索过滤条件追加「排除父块」，用于父子检索模式（§34）。
+
+    ⚠️ 必须用 `must_not: is_parent == True`，不能用 `must: is_parent == False`：
+    老数据点**没有** is_parent 字段，`MatchValue(False)` 对「字段缺失」不匹配，
+    一旦用 must 正向条件，全量历史数据会瞬间检索不到 —— 症状是「打开开关后
+    知识库突然什么都答不出来」，而且不报错、只看日志很难定位。
+
+    must_not 只排除「明确标记为父块」的点，字段缺失的点自然保留，
+    因此**不需要先重灌库**就能安全打开开关。
+
+    权限条件（should）原样保留：must_not 与 should 是 AND 关系，
+    追加后语义是「不是父块 且 (public 或 本人私有)」，不会放宽权限。
+    """
+    cond = FieldCondition(key=PARENT_FLAG_KEY, match=MatchValue(value=True))
+    if filter_obj is None:
+        return Filter(must_not=[cond])
+
+    kwargs: Dict[str, Any] = {"must_not": list(filter_obj.must_not or []) + [cond]}
+    if filter_obj.must:
+        kwargs["must"] = list(filter_obj.must)
+    if filter_obj.should:
+        kwargs["should"] = list(filter_obj.should)
+    if filter_obj.min_should:
+        kwargs["min_should"] = filter_obj.min_should
+    return Filter(**kwargs)
+
+
+def assemble_with_parents(
+    docs: List[Document],
+    parent_map: Dict[str, Tuple[str, Dict[str, Any]]],
+    max_chars: int,
+    source: str = "vector",
+) -> List[Document]:
+    """把命中的子块替换成父块正文（去重 + 预算截断）。
+
+    抽成模块级函数的理由：父块有两个来源
+    —— 向量库里的父块点（历史数据）与 MySQL `document_segment` 表（§35 新路径）。
+    两条路径的**取数**方式不同，但**组装规则**必须完全一致：
+    同一父块只保留一份、保持子块的相关性顺序、总量不超预算。
+    实现写两遍的话，两边迟早会在「预算算不算父块」「重复父块怎么处理」上分叉，
+    而这种分叉在线上表现为"偶尔上下文特别长 / 偶尔漏掉一篇"，极难复现。
+
+    :param docs: 重排后的子块列表（顺序即相关性顺序）
+    :param parent_map: `{parent_id: (父块正文, 父块 metadata)}`
+    :param max_chars: 上下文总字数预算；<=0 表示不限制
+    :param source: 父块来源（only for 日志/观测：vector / store）
+    :return: 按父块去重后的上下文列表
+    """
+    if not docs or not parent_map:
+        return docs
+
+    # 记录每个父块被哪些子块命中（溯源：LLM 看到的是父块，命中来自子块）
+    child_ids_by_parent: Dict[str, List[str]] = {}
+    for doc in docs:
+        meta = doc.metadata or {}
+        parent_id = meta.get("parent_id")
+        if parent_id and not meta.get("is_parent"):
+            child_ids_by_parent.setdefault(str(parent_id), []).append(
+                str(meta.get("chunk_id") or "")
+            )
+
+    result: List[Document] = []
+    used_parents: set = set()
+    used_keys: set = set()
+    used_chars = 0
+    expanded = 0
+
+    for doc in docs:
+        meta = doc.metadata or {}
+        parent_id = str(meta["parent_id"]) if meta.get("parent_id") else ""
+        hit = parent_map.get(parent_id) if parent_id else None
+
+        if hit is not None:
+            # 同一父块被多个子块命中 → 只保留一份（多个子块指向同一段上下文）
+            if parent_id in used_parents:
+                continue
+            text, parent_meta = hit
+            if result and max_chars > 0 and used_chars + len(text) > max_chars:
+                logger.info(
+                    f"父块回填预算耗尽（已用 {used_chars}/{max_chars} 字），丢弃后续父块"
+                )
+                continue
+            new_meta = dict(parent_meta)
+            new_meta["expanded_from_children"] = child_ids_by_parent.get(parent_id, [])
+            used_parents.add(parent_id)
+            used_chars += len(text)
+            expanded += 1
+            result.append(Document(page_content=text, metadata=new_meta))
+            continue
+
+        # 本身就是父块，或老数据没有 parent_id → 原样保留（保守放行）
+        key = str(meta.get("chunk_id") or doc.page_content[:64])
+        if key in used_keys:
+            continue
+        if result and max_chars > 0 and used_chars + len(doc.page_content) > max_chars:
+            logger.info(
+                f"父块回填预算耗尽（已用 {used_chars}/{max_chars} 字），丢弃后续子块"
+            )
+            continue
+        used_keys.add(key)
+        used_chars += len(doc.page_content)
+        result.append(doc)
+
+    logger.info(
+        f"父块回填完成({source}): 子块 {len(docs)} → 上下文 {len(result)} 段"
+        f"（{expanded} 个父块，共 {used_chars} 字）"
+    )
+    # 观测：只上报计数，不上报正文（父块更长，全文会撑爆 trace）
+    mark_current_span(
+        metadata={
+            "retrieval.stage": "parent_expand",
+            "retrieval.parent_source": source,
+            "retrieval.expanded_parents": expanded,
+            "retrieval.input_docs": len(docs),
+            "retrieval.output_docs": len(result),
+            "retrieval.chars": used_chars,
+        }
+    )
+    return result
+
 
 
 # =============================================================================
@@ -757,6 +959,87 @@ class HybridRetriever:
     # 核心检索接口
     # -------------------------------------------------------------------------
 
+    def _expand_parents(self, docs: List[Document]) -> List[Document]:
+        """把命中的**子块**替换成它所属的**父块**（§34 子块检索 / 父块生成）。
+
+        §35 起这是**旧数据兼容路径**：新入库的父块只存在于 MySQL
+        `document_segment`（向量库里不再有父块点），回填由
+        `RAGConversationService._expand_parents_from_store` 走主键查询完成。
+        这里保留是因为历史数据（改造前入库的父子块）父块仍在向量库里，
+        两条路径通过"找不找得到父块"自然分流，不需要按数据版本分支。
+
+        为什么必须放在 RRF + 重排**之后**：
+        - 子块短、聚焦，重排（bge-reranker-base，max_length=512）打分的精度最高；
+        - 父块长，直接送重排会被截断，排序反而变差、且浪费算力。
+
+        为什么按 point_id 批量 `retrieve` 而不是 scroll/filter 查询：
+        父块 id 是已知的（子块 metadata 里的 parent_id），一次按 id 批量取点
+        是最省的路径（不经过向量计算），也不需要额外建 payload 索引。
+
+        降级策略：任何异常（父块点不存在、Qdrant 报错、老数据没有 parent_id）
+        都**原样返回子块**。父子检索是增强项，不能击穿主链路。
+
+        :param docs: 重排后的子块列表
+        :return: 父块列表（去重 + 预算截断），或原列表
+        """
+        if not docs:
+            return docs
+        if not getattr(settings, "parent_child_enabled", False):
+            return docs
+
+        # 1. 收集父块 id（保持首次出现顺序 = 相关性顺序）
+        parent_ids: List[str] = []
+        for doc in docs:
+            meta = doc.metadata or {}
+            if meta.get("is_parent"):
+                continue
+            parent_id = meta.get("parent_id")
+            if not parent_id:
+                continue
+            parent_id = str(parent_id)
+            if parent_id not in parent_ids:
+                parent_ids.append(parent_id)
+
+        if not parent_ids:
+            return docs
+
+        # 2. 按 id 批量取父块
+        try:
+            points = self._vectorstore.client.retrieve(
+                collection_name=self._vectorstore.collection_name,
+                ids=[point_id_of(pid) for pid in parent_ids],
+                with_payload=True,
+                with_vectors=False,
+            )
+        except Exception as e:
+            logger.warning(f"父块回填失败（降级为子块原文）: {e}")
+            return docs
+
+        parent_payloads: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+        for point in points:
+            payload = point.payload or {}
+            meta = payload.get("metadata") or {}
+            if not meta.get("is_parent"):
+                continue
+            pid = meta.get("parent_id") or meta.get("chunk_id")
+            if pid:
+                parent_payloads[str(pid)] = (payload.get("page_content") or "", meta)
+
+        if not parent_payloads:
+            logger.info(
+                f"父块回填：{len(parent_ids)} 个 parent_id 均未命中父块点"
+                f"（数据可能已改为存分段表），交给上层 SQL 回填"
+            )
+            return docs
+
+        return assemble_with_parents(
+            docs,
+            parent_payloads,
+            max_chars=int(getattr(settings, "parent_expand_max_chars", 8000) or 0),
+            source="vector",
+        )
+
+
     @traced(
         "retrieval.hybrid_retrieve",
         as_type="retriever",
@@ -800,6 +1083,13 @@ class HybridRetriever:
             f"RRF k={self._rrf_k}"
         )
 
+        # §34：父子模式下先把父块排除出候选集（否则父块会占满 top_k）
+        if getattr(settings, "parent_child_enabled", False):
+            filter_obj = _exclude_parent_points(filter_obj)
+
+        # §38：被人工禁用的块不参与召回（在过滤阶段排除，不占用 top_k 名额）
+        filter_obj = _exclude_disabled_chunks(filter_obj)
+
         # 步骤 1: 并行执行两路检索
         # 注：稀疏路是查询向量生成 + Qdrant 查询，稠密路涉及 embedding 计算与网络 IO。
         # 若提供了 precomputed_embedding / precomputed_sparse，两路均跳过内部向量生成。
@@ -833,7 +1123,16 @@ class HybridRetriever:
             # 未启用重排序时直接截断
             fused_results = fused_results[:top_k]
 
-        final_results = fused_results
+        # §38：gold 片段在候选内部小幅上移（默认最多 2 位，不影响召回集合）
+        fused_results = _apply_gold_promotion(
+            fused_results,
+            max_promote=int(getattr(settings, "gold_chunk_max_promote", 2))
+            if getattr(settings, "gold_chunk_boost_enabled", True)
+            else 0,
+        )
+
+        # 步骤 4: 父块回填（§34：子块负责召回与排序，父块负责喂上下文）
+        final_results = self._expand_parents(fused_results)
 
         elapsed = time.time() - start_time
         logger.info(
@@ -972,6 +1271,13 @@ class HybridRetriever:
         start_time = time.time()
         logger.info(f"异步混合检索开始，查询='{query[:60]}...'")
 
+        # §34：父子模式下先把父块排除出候选集
+        if getattr(settings, "parent_child_enabled", False):
+            filter_obj = _exclude_parent_points(filter_obj)
+
+        # §38：被人工禁用的块不参与召回
+        filter_obj = _exclude_disabled_chunks(filter_obj)
+
         # 稀疏路与稠密路并发执行（均放入线程池，避免阻塞主事件循环）
         sparse_task = asyncio.to_thread(
             self._sparse_retrieve, query, sparse_top_k, filter_obj, precomputed_sparse
@@ -1009,7 +1315,16 @@ class HybridRetriever:
         else:
             fused_results = fused_results[:top_k]
 
-        final_results = fused_results
+        # §38：gold 片段在候选内部小幅上移
+        fused_results = _apply_gold_promotion(
+            fused_results,
+            max_promote=int(getattr(settings, "gold_chunk_max_promote", 2))
+            if getattr(settings, "gold_chunk_boost_enabled", True)
+            else 0,
+        )
+
+        # §34：父块回填（Qdrant 同步客户端，放线程池避免阻塞事件循环）
+        final_results = await asyncio.to_thread(self._expand_parents, fused_results)
 
         elapsed = time.time() - start_time
         logger.info(f"异步混合检索完成，返回 {len(final_results)} 个，耗时: {elapsed:.3f}s")

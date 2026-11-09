@@ -1132,10 +1132,9 @@ async def task_agent_node(
             "task_answer": task_answer,
             "task_execution_id": task_execution_id,
             "tool_calls": tool_calls,
-            # §21.5：标记「本轮已推过该内容」，供 finalize_node 补推去重。
-            # 不写这个标记，finalize 会以为任务分支没推过 → 把整段答案再推一次，
-            # 用户在流式看完整答案后又看到一遍（§20 F2.4 的 dedup 就靠这个字段）。
-            "pushed_contents": [task_answer] if task_answer else [],
+            # §33：不再返回 `pushed_contents`。推送去重改由 SSE 队列自身的
+            # `pushed_chars` 计数承担（`agent.streaming`）——本节点推了多少正文，
+            # 队列自己知道得最准确，不需要领域层再抄一份（抄的那份历史上三重失效）。
         }
     except GraphInterrupt:
         # 审批中断：持久化已发生的工具调用审计后向上传播（等待审批恢复）

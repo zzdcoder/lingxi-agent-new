@@ -12,9 +12,10 @@ from typing import Any, Optional
 from langchain_core.runnables import RunnableConfig
 
 from core.config import settings
-from agent.knowledge_service import KnowledgeService
+from prompt.prompt_storage import format_intents_for_prompt
+from agent.knowledge_service import KnowledgeService, build_sources
 from agent.stream_emitter import extract_reasoning, extract_text
-from agent.streaming import put_content, put_thinking, get_sse_queue
+from agent.streaming import put_content, put_sources, put_thinking, get_sse_queue
 from agent.state import AgentState
 from agent.observability import metrics, node_trace
 
@@ -116,10 +117,20 @@ async def knowledge_node(
                 f"[Agent-知识库] 语义缓存命中: score={cached.score:.4f}"
             )
             answer = cached.answer
+            # §34 P3：缓存条目里存了上次的引用，命中时一并推出，
+            # 否则「同一个问题问第二次引用就消失」会被当成功能坏了。
+            await put_sources(
+                queue, list(getattr(cached, "sources", None) or []), branch="knowledge"
+            )
             # 模拟流式输出缓存回答
             for i in range(0, len(answer), CACHE_CHUNK_SIZE):
                 await put_content(queue, answer[i : i + CACHE_CHUNK_SIZE], branch="knowledge")
-            await ks.save_answer(conversation_id, user_input, answer)
+            await ks.save_answer(
+                conversation_id,
+                user_input,
+                answer,
+                sources=list(getattr(cached, "sources", None) or []) or None,
+            )
             return {
                 "rag_answer": answer,
                 "cached_answer": answer,
@@ -136,6 +147,11 @@ async def knowledge_node(
             f"[Agent-知识库] 检索完成: {len(docs)} 个文档"
         )
 
+        # 3.5 引用来源（§34 P3）：检索完成即可确定，先于正文推送。
+        #     生成失败或超时时引用仍然有效 ——「依据了哪几篇」本身是确定信息。
+        sources = build_sources(docs)
+        await put_sources(queue, sources, branch="knowledge")
+
         # 4. 获取压缩历史
         history = await ks.get_history(conversation_id)
 
@@ -145,10 +161,17 @@ async def knowledge_node(
         #    避免 SSE 因模型挂死而永久沉默。
         rag = ks.rag
         chain = rag.build_rag_chain_public(model, context_text)
+        # 系统提示词 `RAG_SYSTEM_PROMPT_WITH_CONTEXT` 里有 `{context}` 和
+        # `{intents}` 两个占位符，**都必须显式填充** —— 少给 `intents` 会让
+        # format_messages 抛 KeyError，被本函数外层 except 捕获后变成
+        # `rag_answer=None` + error，前端看到的是「处理失败」而不是答案。
+        # 多意图串行（§27）时这里是 ["knowledge_base","task"]，模型据此
+        # 只输出知识内容、不越界声明「无法处理任务」（由任务分支负责）。
         inputs = {
             "input": user_input,
             "context": context_text,
             "history": history,
+            "intents": format_intents_for_prompt(state.get("intents")),
         }
 
         buffer: list = []
@@ -176,7 +199,7 @@ async def knowledge_node(
         #
         # 关键约定：**有部分产出时不得写入 error 字段**。finalize_node 见到 error 会
         # 覆盖 final_response（→「处理失败：…」），把用户已完整收到的回答变成错误文案；
-        # 且 merge_node 会因 `not rag` 触发知识分支重执行、再打一次已失败的 LLM。
+        # 且并行回滚路径下 finalize 会因 `not rag` 触发知识分支重执行、再打一次已失败的 LLM。
         # 因此 error 仅在「零产出」时写入，语义严格保持为「无可用结果」。
         stream_error: Optional[Exception] = None
         try:
@@ -203,7 +226,7 @@ async def knowledge_node(
         # 6. 回答落库 + 写语义缓存（best-effort）
         #    仅在确有产出时落库/写缓存：避免把空串写进会话历史与语义缓存。
         if full_response:
-            await ks.save_answer(conversation_id, user_input, full_response)
+            await ks.save_answer(conversation_id, user_input, full_response, sources=sources)
             # §18.2：写入同样受意图准入约束——被 DENY 的意图不产出缓存条目，
             # 避免往集合里塞入永远命不中的脏数据。
             if query_embedding and _cache_allowed(state):
@@ -216,6 +239,7 @@ async def knowledge_node(
                     intent=_intents_key(state),
                     model=model,
                     ttl_class=state.get("cache_ttl_seconds"),
+                    sources=sources,
                 )
         elif stream_error is not None:
             # 零产出（如建连即失败）：无可用结果，如实上报，由 merge 转可读提示

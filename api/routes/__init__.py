@@ -9,6 +9,7 @@ from api.routes import attachments
 from api.routes import auth
 from api.routes import metadata
 from api.routes import file_process
+from api.routes import knowledge
 from api.routes import conversation
 
-__all__ = ["attachments", "auth", "metadata", "file_process", "conversation"]
+__all__ = ["attachments", "auth", "metadata", "file_process", "knowledge", "conversation"]

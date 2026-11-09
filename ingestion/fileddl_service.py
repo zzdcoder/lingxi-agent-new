@@ -20,7 +20,13 @@ from core import get_db
 from core.config import settings
 from core.exceptions import FileProcessingException, FileDownloadException
 from models import User, UserOut
-from models.file_schema import FileDDLAndSplitInput, FileDDLAndSplitOutput, ChunkResult
+from models.file_schema import (
+    ChildChunkConfig,
+    ChunkResult,
+    FileDDLAndSplitInput,
+    FileDDLAndSplitOutput,
+    ParentChunkConfig,
+)
 
 # 导入相关模块
 from ingestion.cos_service import get_cos_service, FileStorageService
@@ -129,7 +135,10 @@ class FileDDLSplitService:
                         self.DOMAIN_MAP.get(d, d)
                         for d in input_data.belong_demain
                     ],
-                }
+                },
+                input_data.segment_mode,
+                input_data.parent_config,
+                input_data.child_config,
             )
             logger.info(f"文本分割完成，生成 {len(documents)} 个块, 耗时: {time.time() - step_start:.2f}s")
 
@@ -212,7 +221,10 @@ class FileDDLSplitService:
         separators: str,
         chunk_size: int,
         chunk_overlap: int,
-        metadata: Dict[str, Any]
+        metadata: Dict[str, Any],
+        segment_mode: str = "general",
+        parent_config: Optional[ParentChunkConfig] = None,
+        child_config: Optional[ChildChunkConfig] = None,
     ) -> List[Document]:
         """
         分割文本
@@ -223,9 +235,34 @@ class FileDDLSplitService:
         :param chunk_size: 块大小
         :param chunk_overlap: 块重叠
         :param metadata: 元数据
-        :return: Document列表
+        :param segment_mode: 分段模式（§34）：general / parent_child
+        :param parent_config: 父块配置（ParentChunkConfig，仅父子模式使用）
+        :param child_config: 子块配置（ChildChunkConfig，仅父子模式使用）
+        :return: Document列表（父子模式下父块与子块混排）
         """
         logger.info("元数据信息为："+json.dumps(metadata,ensure_ascii=False))
+
+        # §34：父子模式走独立切分器，产出扁平列表（层级关系在 metadata 里）
+        if segment_mode == "parent_child":
+            p_cfg = parent_config or ParentChunkConfig(
+                max_length=settings.parent_chunk_size
+            )
+            c_cfg = child_config or ChildChunkConfig(
+                max_length=settings.child_chunk_size,
+                overlap=settings.child_chunk_overlap,
+            )
+            return self.text_splitter.split_parent_child(
+                text=content,
+                file_type=file_type,
+                parent_delimiter=p_cfg.delimiter,
+                parent_max_length=p_cfg.max_length,
+                parent_mode=p_cfg.mode,
+                child_delimiter=c_cfg.delimiter,
+                child_max_length=c_cfg.max_length,
+                child_overlap=c_cfg.overlap,
+                metadata=metadata,
+            )
+
         # 处理默认分隔符
         if not separators or separators.strip() == "":
             separators = settings.file_default_separators
@@ -288,7 +325,10 @@ class FileDDLSplitService:
                         self.DOMAIN_MAP.get(d, d)
                         for d in input_data.belong_demain
                     ],
-                }
+                },
+                input_data.segment_mode,
+                input_data.parent_config,
+                input_data.child_config,
             )
 
             return FileDDLAndSplitOutput(deal_result=[

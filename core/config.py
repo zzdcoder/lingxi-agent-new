@@ -47,6 +47,27 @@ class Settings(BaseSettings):
     file_default_separators: str = "\n\n,\n"  # 默认分隔符
     file_temp_dir: str = "./temp"  # 临时文件目录
 
+    # ============================================================
+    # 父子分段（子块检索 / 父块生成，§34）
+    # ============================================================
+    # 注意两个开关是**解耦**的：
+    #   - segment_mode（请求级）决定「怎么写」：是否按父子两层切分并入库；
+    #   - parent_child_enabled（全局）决定「怎么读」：检索命中子块后是否回填父块。
+    # 这样入库改造可以先行，检索侧按灰度再打开，关闭时与改造前完全等价。
+    parent_child_enabled: bool = False       # 检索侧父块回填总开关，默认关闭=零行为变化
+    parent_chunk_size: int = 2000            # 默认父块大小（字符）
+    parent_chunk_overlap: int = 0            # 默认父块重叠（父块通常按语义边界切，不重叠）
+    parent_full_max_chars: int = 10000       # full 模式单父块硬上限，超过退化为按长度切
+    child_chunk_size: int = 350              # 默认子块大小（检索单元）
+    child_chunk_overlap: int = 50            # 默认子块重叠
+    parent_expand_max_chars: int = 8000      # 单次检索回填父块正文总预算，防撑爆 prompt
+
+    # §35：分段表作为父子关系的事实源（MySQL document_segment）
+    # 开启后：父块只落 MySQL，向量库只存子块（+ segment_id）；
+    # 回填走主键 SQL（含权限二次校验），而不是再去向量库取父块点。
+    # 任何异常都降级回向量库回填路径，不影响检索可用性。
+    segment_store_enabled: bool = True
+
     # 通义千问 DashScope API Key（经 .env.dev 的 OPENAI_API_KEY 注入，禁止硬编码）
     api_key: str = Field(default="", validation_alias="OPENAI_API_KEY")
 
@@ -141,10 +162,10 @@ class Settings(BaseSettings):
     # langchain-core 的传递依赖存在，但只要没有 LANGSMITH_TRACING 环境变量，
     # langchain-core 就不会挂 tracer，不会产生任何上报。
 
-    # 超时体系（三层工具/LLM/任务 之外的补全：整体请求 / 汇聚 LLM / 恢复执行）
+    # 超时体系（三层工具/LLM/任务 之外的补全：整体请求 / 恢复执行）
+    # §33：原 `agent_merge_timeout_seconds` / `agent_merge_llm_retries` 已随 merge
+    # 节点的 LLM 合并路径一并删除（extra="ignore"，.env 里遗留旧键不会报错）。
     agent_request_timeout_seconds: int = 180       # 单次 /api/agent/chat 主图执行整体超时（秒）
-    agent_merge_timeout_seconds: int = 60          # merge 汇总节点 LLM 调用超时（秒）
-    agent_merge_llm_retries: int = 1               # merge 汇总 LLM 失败重试次数（不含首次）
     agent_resume_timeout_seconds: int = 300        # 审批/追问恢复图执行的整体超时（秒）
     agent_graph_recursion_limit: int = 100         # 主图 / 任务 Agent 递归步数上限（防死循环）
 
@@ -213,6 +234,20 @@ class Settings(BaseSettings):
     # 统一 LLM 服务地址（收敛此前散落在 11 处 ChatOpenAI 实例化里的硬编码字面量）
     llm_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
+    # §37 文档摘要：知识库管理台「生成摘要」用的模型。
+    # 与对话默认模型（qwen-turbo）分开配置：摘要是一次性内部产物，
+    # 既不需要思考过程，也不应该跟着前台切换的模型走（否则同一篇文档
+    # 因前台选了不同模型而生成风格不一致的摘要）。
+    document_summary_model: str = "qwen-turbo"
+    document_summary_max_chars: int = 8000         # 送入摘要的正文上限（防超长 prompt）
+
+    # §38 gold chunk：人工认可的高质量片段
+    # 只做「候选内部有界上移」，不参与分数加权 —— 加权需要拿到每一路的原始分数，
+    # 而 RRF 与 reranker 的分数尺度不同，同一个权重在两套链路里效果完全不一样。
+    # 上移 N 位与尺度无关，且**召回集合一个不变**，因此不可能损害召回率。
+    gold_chunk_boost_enabled: bool = True           # gold 上移总开关（False = 纯标注，不影响检索）
+    gold_chunk_max_promote: int = 2                 # 最多上移几位（0 = 等于关闭）
+
     agent_reasoning_enabled: bool = True           # 思考过程总开关（关闭后不请求也不推送）
     # 支持思考过程的模型前缀白名单（逗号分隔，前缀匹配）。
     # 只放白名单是刻意的：非思考模型传 enable_thinking 可能直接报错，
@@ -260,9 +295,15 @@ class Settings(BaseSettings):
                                                    # 不支持该参数的模型会忽略它；若出现兼容问题置 False。
     intent_list_patterns_enabled: bool = True      # 「有哪些X / 列出X / X清单」句式强信号开关（§17.3）
     intent_proto_warmup_enabled: bool = True       # 启动时预热原型向量（§17.3）
-    agent_merge_cross_turn_guard: bool = True      # 跨轮状态隔离：merge 按本轮分支标记判定，
-                                                   # 忽略检查点里的历史残留（§17.2）。
-                                                   # False 则回落「字段非空」旧判据
+    agent_merge_cross_turn_guard: bool = True      # 跨轮状态隔离（§17.2 → §33）。
+                                                   # True（默认）：由入口节点
+                                                   # `intent_router` 每轮**清零**
+                                                   # rag_answer / task_answer /
+                                                   # final_response / error，
+                                                   # 下游读到的一定是本轮产出。
+                                                   # False：不清零，退回 finalize 内的
+                                                   # executed_branches 兜底判据
+                                                   # （仅审计回写受保护，拼接不做防御）。
     agent_db_table_name_fuzzy: bool = True         # DB 工具表名单复数保守归一（§17.4）
 
     # ---- §25 工具侧可观测性与能力补全（P1/P2）----
@@ -303,18 +344,18 @@ class Settings(BaseSettings):
 
     # ---- §27 多意图串行化 × 上游上下文注入 ----
     #
-    # 四个开关对应改造的四个步骤（详见
+    # 三个开关对应改造的三个步骤（详见
     # `docs/multi_intent_serial_and_context_injection_plan.md`），
     # **每一个都可独立回滚**。
+    #
+    # §33 说明：原 `agent_merge_llm_enabled`（merge 是否调 LLM 合并）已删除 ——
+    # merge 节点整体移除，两段产出的拼接固定走 `_concat_answers`（免 LLM）。
     agent_multi_intent_serial: bool = True         # 多意图 {task, knowledge_base} 是否串行（§27.3）。
                                                    # True：先进知识分支，产出落 state 后由
                                                    # `route_after_knowledge` 接力进任务分支；
                                                    # False：恢复并行 fan-out 旧行为
-    agent_merge_llm_enabled: bool = False          # merge 是否调用 LLM 合并两段结果（§27.4）。
-                                                   # False（默认）：走 `_concat_answers` 拼接。
-                                                   # 省掉的一次 LLM 输入含 rag + task 两段全文
-                                                   # （链路最大），且其超时 60s × 重试 1 次
-                                                   # = 最坏 120s，又位于 DAG 必经汇聚点
+                                                   # （并行时 finalize 会补跑被中断取消的
+                                                   #   知识分支，即 `_recover_knowledge_branch`）
     agent_task_kb_context_inject: bool = True      # 是否把上游知识分支的 context_text 注入任务
                                                    # Agent 系统提示（§27.5）。注入后模型不必重复
                                                    # 调 search_knowledge，省「1 次决定调工具的
@@ -339,7 +380,10 @@ class Settings(BaseSettings):
 
     # 缓存维度版本：任一 bump 后旧条目**自动失配**（逻辑失效，无需删数据）
     cache_schema_version: str = "1"                # 缓存结构版本（字段变更时 bump）
-    cache_prompt_version: str = "1"                # 提示词版本（RAG/系统提示变更时 bump）
+    cache_prompt_version: str = "2"                # 提示词版本（RAG/系统提示变更时 bump）
+                                                   # v2: RAG_SYSTEM_PROMPT_WITH_CONTEXT 新增
+                                                   #     {intents} 占位符 + 「意图含 task 时
+                                                   #     只输出知识内容」约束
     cache_kb_version: str = "v1"                   # 知识库内容版本（§18 P1 改为真实指纹前，
                                                    # 由文档变更处显式 bump）
 
@@ -374,9 +418,11 @@ class Settings(BaseSettings):
 
     # ---- §20 收尾补推 ----
     agent_push_final_response: bool = True         # finalize 节点是否补推 final_response。
-                                                   # merge 合并后的最终回答只在该节点产生，
-                                                   # 原实现不推送 → 降级路径下前端收不到任何内容。
-                                                   # False → 回到改动前行为（不补推）
+                                                   # §33 起判据为「SSE 队列是否已推过正文」
+                                                   # （`pushed_chars_of`）：分支已推过就跳过，
+                                                   # 只在「一条都没推出来」时兜底，避免
+                                                   # 降级路径下前端收不到任何内容。
+                                                   # False → 完全不补推（回到更早的行为）
 
     # ---- §20 删除策略（delete_data） ----
     agent_delete_mode: str = "logical"             # physical（真删）| logical（标记删除）

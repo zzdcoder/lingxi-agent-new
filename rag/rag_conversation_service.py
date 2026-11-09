@@ -19,7 +19,11 @@ from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 
-from rag.hybrid_retriever import HybridRetriever, CrossEncoderReranker
+from rag.hybrid_retriever import (
+    CrossEncoderReranker,
+    HybridRetriever,
+    assemble_with_parents,
+)
 from rag.memory_mysql import MySQLChatMessageHistory, MySQLConversationSummaryMemory
 from rag.semantic_cache import SemanticCache, get_semantic_cache
 from prompt.prompt_storage import (
@@ -28,6 +32,7 @@ from prompt.prompt_storage import (
     SUMMARY_GENERATION_PROMPT,
     CONVERSATION_SUMMARY_PREFIX,
     INCREMENTAL_SUMMARY_PROMPT,
+    format_intents_for_prompt,
 )
 from embeddings.embedding_deal import DashScopeEmbedding
 from core.config import settings
@@ -66,6 +71,43 @@ def set_hybrid_retriever(retriever: HybridRetriever) -> None:
 def get_hybrid_retriever() -> Optional[HybridRetriever]:
     """获取全局混合检索器实例。"""
     return _hybrid_retriever
+
+
+def build_rag_prompt_template(context: str) -> ChatPromptTemplate:
+    """
+    按「本轮是否有检索上下文」选择系统提示词，产出统一结构的 Prompt 模板。
+
+    抽成模块级函数的原因：Agent 图的 `knowledge` 节点与 `/rag` 纯知识库接口
+    共用同一套提示词，模板结构必须只有一处定义，否则改提示词时容易只改一半。
+
+    ⚠️ 占位符契约：`RAG_SYSTEM_PROMPT_WITH_CONTEXT` 含 `{context}` **和**
+    `{intents}`，两者都必须在链输入的 inputs 里显式给出
+    （`{intents}` 用 `format_intents_for_prompt()` 渲染）。少给任一项，
+    `format_messages` 会抛 `KeyError`，整条知识库问答直接失败。
+
+    :param context: 格式化后的检索上下文；空串表示无上下文，走通用提示词
+    :return: 可直接管道接入 LLM 的 ChatPromptTemplate
+    """
+    system_prompt = (
+        RAG_SYSTEM_PROMPT_WITH_CONTEXT if context
+        else RAG_SYSTEM_PROMPT_WITHOUT_CONTEXT
+    )
+    return ChatPromptTemplate.from_messages([
+        ("system", system_prompt),
+        MessagesPlaceholder(variable_name="history"),
+        ("human", "{input}"),
+    ])
+
+
+def _cache_kb_version() -> str:
+    """知识库缓存版本（与 agent.knowledge_service._cache_kb_version 口径一致，§34）。
+
+    两处必须保持一致：`/rag` 纯知识库接口与 Agent 知识分支共用同一个缓存集合，
+    版本维度不同会导致「两个入口互相读不到对方的缓存」（各自都能命中，但数据翻倍），
+    或者更糟——开关翻转后一边失效、另一边继续命中旧上下文。
+    """
+    base = str(settings.cache_kb_version or "v1")
+    return f"{base}|pc1" if getattr(settings, "parent_child_enabled", False) else base
 
 
 def init_hybrid_retriever() -> HybridRetriever:
@@ -207,7 +249,7 @@ class RAGConversationService:
                     precomputed_embedding=query_embedding,
                     intent="knowledge_base",
                     model=model,
-                    kb_version=str(settings.cache_kb_version or "v1"),
+                    kb_version=_cache_kb_version(),
                     prompt_version=str(settings.cache_prompt_version or "1"),
                 )
                 if cached:
@@ -246,6 +288,9 @@ class RAGConversationService:
             async for chunk in self._stream_rag_response(
                 rag_chain, user_input, context_text, mysql_history,
                 response_collector=response_collector,
+                # 本接口是纯知识库问答，意图恒为 knowledge_base
+                # （与下方语义缓存写入用的 intent 维度保持一致）
+                intents=["knowledge_base"],
             ):
                 yield chunk
             
@@ -262,7 +307,7 @@ class RAGConversationService:
                         login_username=login_username,
                         intent="knowledge_base",
                         model=model,
-                        kb_version=str(settings.cache_kb_version or "v1"),
+                        kb_version=_cache_kb_version(),
                         prompt_version=str(settings.cache_prompt_version or "1"),
                         ttl_class=int(settings.cache_ttl_knowledge_seconds or 86400),
                     )
@@ -368,6 +413,18 @@ class RAGConversationService:
                         filter=filter_obj,
                     )
 
+            # §37：先剔除「已禁用 / 已归档」的文档，再做父块回填。
+            # 顺序很重要 —— 反过来的话会为一段注定要被丢弃的内容多查一次分段表。
+            docs = await self._filter_inactive_documents(docs)
+
+            # §35：父块优先从分段表回填（主键查询 + 权限二次校验）。
+            # 分段表不可用 / 没有对应行时原样返回，向量库回填（旧数据）已在
+            # aretrieve 内部做过，因此两条路径互不干扰。
+            docs = await self._expand_parents_from_store(docs, login_username)
+
+            # §37：累加召回次数（best-effort，失败不影响本次回答）
+            await self._bump_recall_counts(docs)
+
 
             logger.info(f"检索完成: 查询='{query}', 找到 {len(docs)} 个文档")
             for idx, doc in enumerate(docs, 1):
@@ -384,6 +441,140 @@ class RAGConversationService:
 
 
 
+
+    async def _filter_inactive_documents(self, docs: List[Any]) -> List[Any]:
+        """剔除已禁用 / 已归档文档的命中（§37）。
+
+        为什么需要后过滤：知识的「启用/禁用」状态存在 MySQL `knowledge_document`，
+        而向量库里每个点只带权限、不带业务状态。不做这一步的话，用户在管理台
+        把一篇文档设为「已禁用」，它仍然会被检索命中并出现在答案里 ——
+        按钮点了没效果，且没有任何报错可循。
+
+        代价：检索后多一次集合比对（正常量级只有几十个 doc_id），可忽略。
+        禁用集合带 30 秒进程内缓存，见 `document_store.load_inactive_doc_ids_cached`。
+
+        降级：任何异常都返回原 docs（宁可能召回，不能丢召回）。
+        """
+        if not docs:
+            return docs
+        try:
+            from ingestion.document_store import load_inactive_doc_ids_cached
+
+            inactive = await load_inactive_doc_ids_cached()
+            if not inactive:
+                return docs
+
+            kept = []
+            dropped = 0
+            for doc in docs:
+                meta = getattr(doc, "metadata", None) or {}
+                doc_id = str(meta.get("doc_id") or meta.get("file_id") or "")
+                if doc_id and doc_id in inactive:
+                    dropped += 1
+                    continue
+                kept.append(doc)
+
+            if dropped:
+                logger.info(
+                    f"[§37] 检索结果剔除 {dropped} 条（文档已禁用/归档），"
+                    f"剩余 {len(kept)} 条"
+                )
+            return kept
+        except Exception as e:
+            logger.warning(f"[§37] 剔除禁用文档失败（保留全部结果）: {e}")
+            return docs
+
+    async def _bump_recall_counts(self, docs: List[Any]) -> None:
+        """累加命中文档的召回次数（§37，best-effort）。
+
+        只统计**子块命中**的 doc_id：回填后的父块与子块同属一篇文档，
+        不去重的话一次检索会让同一篇文档的召回次数 +2、+3，
+        这个数字就失去可比性了。
+        """
+        if not docs:
+            return
+        try:
+            from ingestion.document_store import bump_recall_counts_isolated
+            from ingestion.chunk_store import bump_chunk_recall_isolated
+
+            doc_ids = set()
+            chunk_ids = set()
+            for doc in docs:
+                meta = getattr(doc, "metadata", None) or {}
+                doc_id = meta.get("doc_id") or meta.get("file_id")
+                if doc_id:
+                    doc_ids.add(str(doc_id))
+                # §38：块级召回统计。父子模式下最终喂给模型的是父块，
+                # 因此这里统计到父块 chunk_id 上 —— 用户想看的是
+                # 「哪一段内容真正被用上」，而父块才是被用的那一段。
+                chunk_id = meta.get("chunk_id")
+                if chunk_id:
+                    chunk_ids.add(str(chunk_id))
+
+            if doc_ids:
+                await bump_recall_counts_isolated(doc_ids)
+            if chunk_ids:
+                await bump_chunk_recall_isolated(chunk_ids)
+        except Exception as e:
+            logger.warning(f"[§37] 召回次数统计失败（忽略）: {e}")
+
+    async def _expand_parents_from_store(
+        self, docs: List[Any], login_username: Optional[str]
+    ) -> List[Any]:
+        """从 `document_segment` 表回填父块（§35）。
+
+        与 `HybridRetriever._expand_parents`（向量库取父块点）的分工：
+        - 新数据：父块只在 MySQL，向量库里没有父块点 → 向量回填查不到，
+          这里按主键批量取回，并**顺带做权限二次校验**（`auth_option` 已上提为独立列）；
+        - 老数据：MySQL 里没有对应行 → 返回空 map，保持 aretrieve 已回填的结果。
+
+        降级：任何异常都返回原 docs。分段表是加速与治理层，
+        它挂了最多是"回到改造前的小块喂 LLM"，不能让问答整体失败。
+        """
+        if not docs:
+            return docs
+        if not getattr(settings, "segment_store_enabled", False):
+            return docs
+        if not getattr(settings, "parent_child_enabled", False):
+            return docs
+        if self.db is None:
+            return docs
+
+        parent_ids: List[str] = []
+        for doc in docs:
+            meta = getattr(doc, "metadata", None) or {}
+            if meta.get("is_parent"):
+                continue
+            pid = meta.get("parent_id")
+            if pid and str(pid) not in parent_ids:
+                parent_ids.append(str(pid))
+        if not parent_ids:
+            return docs
+
+        try:
+            from ingestion.segment_store import SegmentStore
+
+            parent_map = await SegmentStore(self.db).load_parents(
+                parent_ids,
+                username=login_username,
+                budget_chars=int(getattr(settings, "parent_expand_max_chars", 8000) or 0),
+            )
+        except Exception as e:
+            logger.warning(f"[§35] 分段表回填失败（降级为子块原文）: {e}")
+            return docs
+
+        if not parent_map:
+            logger.info(
+                f"[§35] 分段表未命中父块（{len(parent_ids)} 个 id），保持当前上下文"
+            )
+            return docs
+
+        return assemble_with_parents(
+            docs,
+            parent_map,
+            max_chars=int(getattr(settings, "parent_expand_max_chars", 8000) or 0),
+            source="store",
+        )
 
     def _format_context(self, docs: List[Any]) -> str:
         """
@@ -460,20 +651,31 @@ class RAGConversationService:
         conversation_id: str,
         user_input: str,
         answer: str,
+        sources: Optional[List[dict]] = None,
     ) -> None:
         """
         Agent 图节点复用：将用户输入与回答写入会话历史并提交事务。
 
+        §34 P3：`sources` 写进 AIMessage.additional_kwargs，
+        由 `/conversation/{id}/messages` 原样透传（MessageOut 已有该字段），
+        因此刷新页面后引用面板能重建，不需要新增表或列。
+
         :param conversation_id: 会话 ID
         :param user_input: 用户输入
         :param answer: 回答内容
+        :param sources: 引用来源（落库供历史回放）
         """
         mysql_history = MySQLChatMessageHistory(
             session=self.db,
             conversation_id=conversation_id,
         )
         await mysql_history.add_message(HumanMessage(content=user_input))
-        await mysql_history.add_message(AIMessage(content=answer))
+        await mysql_history.add_message(
+            AIMessage(
+                content=answer,
+                additional_kwargs={"sources": sources} if sources else {},
+            )
+        )
         await self.db.commit()
 
     def build_rag_chain_public(self, model: str, context: str) -> Any:
@@ -739,21 +941,8 @@ class RAGConversationService:
             streaming=True,
         )
         
-        # 构建 Prompt
-        if context:
-            # 有检索上下文：使用 RAG Prompt
-            prompt_template = ChatPromptTemplate.from_messages([
-                ("system", RAG_SYSTEM_PROMPT_WITH_CONTEXT),
-                MessagesPlaceholder(variable_name="history"),
-                ("human", "{input}"),
-            ])
-        else:
-            # 无检索上下文：使用普通对话 Prompt
-            prompt_template = ChatPromptTemplate.from_messages([
-                ("system", RAG_SYSTEM_PROMPT_WITHOUT_CONTEXT),
-                MessagesPlaceholder(variable_name="history"),
-                ("human", "{input}"),
-            ])
+        # 构建 Prompt（模板结构与占位符契约统一由 build_rag_prompt_template 维护）
+        prompt_template = build_rag_prompt_template(context)
         
         # 创建对话链
         chain = prompt_template | llm
@@ -767,6 +956,7 @@ class RAGConversationService:
         context: str,
         mysql_history: MySQLChatMessageHistory,
         response_collector: Optional[list] = None,
+        intents: Optional[list] = None,
     ) -> AsyncGenerator[bytes, None]:
         """
         流式执行 RAG 对话
@@ -776,6 +966,8 @@ class RAGConversationService:
         :param context: 检索到的上下文
         :param mysql_history: MySQL 历史存储
         :param response_collector: 可选的共享容器 [str]，用于向调用方传递完整回答
+        :param intents: 本轮意图列表。系统提示词含 `{intents}` 占位符，
+                        缺省会抛 KeyError；纯知识库接口恒为 ["knowledge_base"]
         :yield: SSE 格式的数据
         """
         try:
@@ -798,6 +990,8 @@ class RAGConversationService:
                 "input": user_input,
                 "context": context,
                 "history": compressed_history,
+                # 系统提示词的 `{intents}` 占位符必须显式填充
+                "intents": format_intents_for_prompt(intents or ["knowledge_base"]),
             }
             
             # 使用 astream 获取流式响应

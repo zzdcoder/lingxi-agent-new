@@ -6,6 +6,7 @@ Agent SSE 流式辅助
 - {"event": "content", "content": "..."}            正文 token
 - {"event": "thinking", "content": "..."}           思考过程 token（§21.2 新增）
 - {"event": "tool", "tool": "...", "status": "..."} 工具调用进度（§21.2 新增）
+- {"event": "sources", "sources": [...]}            引用来源（§34 P3 新增）
 - {"event": "status", "status": "...", ...}         任务/审批状态
 - {"event": "ping"}                                 心跳
 - {"event": "done"}                                 完成
@@ -118,6 +119,42 @@ async def put_frame(queue: asyncio.Queue, frame: bytes, kind: str = "frame") -> 
     return await _safe_put(queue, frame, kind)
 
 
+def _record_pushed(queue: asyncio.Queue, content: str) -> None:
+    """
+    累加该队列**已成功推送**的正文长度（§33）。
+
+    这是「用户已经看到多少正文」的事实源，挂在队列对象上而非送进 AgentState：
+    - 它是**传输层**状态，不是领域状态，不该进检查点（MySQL 每轮序列化）；
+    - 跨分支天然共享（knowledge / chat / task / final 共用同一个队列）；
+    - 跨恢复轮天然累积（审批恢复复用同一个队列），正好表达「用户已看过」。
+
+    失败静默：计数只用于补推去重，取不到就退化为「保守不补推」，
+    绝不因为记账失败影响投递。
+    """
+    try:
+        queue._pushed_chars = getattr(queue, "_pushed_chars", 0) + len(content or "")
+    except Exception:
+        pass
+
+
+def pushed_chars_of(queue: asyncio.Queue) -> int:
+    """
+    读取队列上已成功推送的正文总长度（§33）。
+
+    `finalize` 据此决定是否补推：> 0 说明分支已经推过正文，拼接结果就是
+    已推内容的组合，再推一遍用户会看到重复文字。
+
+    :param queue: SSE 事件队列（None / 属性缺失时返回 0）
+    :return: 已推送正文字符数
+    """
+    if queue is None:
+        return 0
+    try:
+        return int(getattr(queue, "_pushed_chars", 0) or 0)
+    except Exception:
+        return 0
+
+
 async def put_content(queue: asyncio.Queue, content: str, branch: str = "") -> bool:
     """
     推送普通 token 事件。
@@ -143,7 +180,11 @@ async def put_content(queue: asyncio.Queue, content: str, branch: str = "") -> b
     if queue is not None and content:
         frame = build_sse_frame("content", content=content, branch=branch) if branch \
             else build_sse_frame("content", content=content)
-        return await _safe_put(queue, frame, "content")
+        ok = await _safe_put(queue, frame, "content")
+        if ok:
+            # §33：只统计**真的投递成功**的正文，供 finalize 判断要不要补推
+            _record_pushed(queue, content)
+        return ok
     return False
 
 
@@ -166,6 +207,42 @@ async def put_thinking(queue: asyncio.Queue, content: str) -> bool:
     if queue is not None and content:
         return await _safe_put(queue, build_sse_frame("thinking", content=content), "thinking")
     return False
+
+
+async def put_sources(
+    queue: asyncio.Queue,
+    sources: list,
+    branch: str = "knowledge",
+) -> bool:
+    """推送引用来源事件（§34 P3）。
+
+    为什么单独一个事件而不是塞进 content：
+    引用是**结构化数据**（含 doc_id / chunk_id，前端要能点开、能去重、能排序），
+    混进正文会迫使前端再解析文本，而且正文是流式增量、引用是整体列表，
+    两者生命周期完全不同（引用在检索完就能确定，正文还在生成）。
+
+    为什么在**生成之前**推送：
+    用户能先看到「依据了哪几篇」，再读答案；生成失败时引用也不会丢
+    —— 检索确实发生了，这本身就是有效信息。
+
+    帧结构：`{"event": "sources", "branch": "knowledge", "sources": [...]}`
+
+    体量控制：来源条数与摘要长度由 `knowledge_service.build_sources` 限制，
+    这里不再二次裁剪（裁剪逻辑分散在两处最容易出现「前端显示被截断的摘要」）。
+
+    :param queue: SSE 事件队列
+    :param sources: 来源条目列表（已裁剪的 dict）
+    :param branch: 来源所属分支；空列表不推送，避免前端渲染空面板
+    :return: 是否投递成功
+    """
+    if queue is None or not sources:
+        return False
+    frame = (
+        build_sse_frame("sources", sources=list(sources), branch=branch)
+        if branch
+        else build_sse_frame("sources", sources=list(sources))
+    )
+    return await _safe_put(queue, frame, "sources")
 
 
 async def put_tool(
