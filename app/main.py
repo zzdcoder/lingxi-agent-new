@@ -44,6 +44,16 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 load_dotenv(".env.dev")
 
+# §39 配置中心（Nacos）：同步 bootstrap。
+# 位置必须在 init_langfuse 等任何「读取 settings 做初始化」的步骤之前 ——
+# 插错位置不会报错，只会静默不生效。开关关闭 / 不可达时静默回落 .env，绝不阻断启动。
+try:
+    from core.nacos_config import bootstrap as nacos_bootstrap
+
+    nacos_bootstrap()
+except Exception as e:  # 配置中心自身异常不得阻塞启动
+    print(f"[配置中心] Nacos bootstrap 失败（回落 .env）: {e}")
+
 # 观测初始化（阶段 4 + §31）：
 # ① trace_id 注入所有既有 logger；② Langfuse 追踪开关（**唯一追踪后端**）。
 # 必须在任何可能造成请求处理前完成，且不因失败阻塞启动。
@@ -94,6 +104,38 @@ async def lifespan(app: FastAPI):
             await conn.run_sync(Base.metadata.create_all)
     except Exception as exc:
         logger.warning(f"数据库初始化失败，应用将以降级模式运行: {exc}")
+
+    # §39 配置中心：启动 v1 长轮询监听 + 兜底对账；Redis：建立 Sentinel 连接。
+    # 两者都是「有则用、无则降级」，绝不阻塞启动。
+    nacos_fallback_task = None
+    try:
+        from core.nacos_config import recheck as nacos_recheck
+        from core.nacos_config import start_watcher as nacos_start_watcher
+
+        # start_watcher 内部可能同步拉配置而阻塞，放到线程里执行。
+        if await asyncio.to_thread(nacos_start_watcher):
+            async def nacos_fallback_loop():
+                while True:
+                    await asyncio.sleep(settings.nacos_fallback_check_interval_seconds)
+                    try:
+                        if await asyncio.to_thread(nacos_recheck):
+                            logger.info("[配置中心] 兜底对账发现变更并已重新覆盖")
+                    except Exception as e:
+                        logger.debug(f"[配置中心] 兜底对账异常: {e}")
+
+            nacos_fallback_task = asyncio.create_task(nacos_fallback_loop())
+    except Exception as e:
+        logger.warning(f"[配置中心] 启动配置监听失败（回落 .env）: {e}")
+
+    try:
+        from core.redis_client import init_redis
+
+        if await init_redis():
+            logger.info("Redis Sentinel 连接初始化完成")
+        elif settings.redis_enabled:
+            logger.warning("Redis Sentinel 初始化失败（降级为未连接，不影响业务）")
+    except Exception as e:
+        logger.warning(f"Redis 初始化异常（降级为未连接）: {e}")
 
     # 同步工具注册表（启动注册）：扫描 @tool 装饰器工具 + ToolSpec 注册表 → tool_registry 表
     # 失败不阻塞启动（任务节点绑定工具时降级为无工具可用，见 agent/tools/manager.py）
@@ -247,6 +289,8 @@ async def lifespan(app: FastAPI):
     cleanup_task.cancel()
     cache_task.cancel()
     circuit_task.cancel()
+    if nacos_fallback_task is not None:
+        nacos_fallback_task.cancel()
 
     # 关闭熔断恢复定时探测调度器
     if scheduler is not None:
@@ -265,6 +309,18 @@ async def lifespan(app: FastAPI):
         await close_checkpointer()
     except Exception as e:
         logger.warning(f"审批检查点关闭异常: {e}")
+
+    # §39：注销 Nacos 配置监听、关闭 Redis 连接池（异常均不阻塞退出）
+    try:
+        from core.nacos_config import shutdown as nacos_shutdown
+        nacos_shutdown()
+    except Exception as e:
+        logger.warning(f"[配置中心] Nacos 关闭异常: {e}")
+    try:
+        from core.redis_client import close_redis
+        await close_redis()
+    except Exception as e:
+        logger.warning(f"Redis 关闭异常: {e}")
 
     # §31：冲刷 Langfuse 缓冲区并关闭客户端。
     # ⚠️ **必须 flush**：SDK 走 OpenTelemetry 批量导出，不刷会**整体丢失**最后一批 span。

@@ -1,0 +1,145 @@
+# ============================================================
+# 灵犀 Agent —— Nacos 配置内容模板
+# ------------------------------------------------------------
+# DataId: lingxi-agent.yml   Group: DEFAULT_GROUP   格式: YAML
+# 直接整段粘贴到 Nacos 控制台「配置管理 → 配置内容」即可。
+#
+# 三层配置模型（详见 docs/lingxi_agent_langgraph_redesign.md §39）：
+#   core/config.py   中性默认值（类型安全的兜底，不含任何真实环境信息）
+#   .env / 环境变量   密钥、跨环境拓扑差异、导入期消费的参数（Nacos 自己也在这一层）
+#   Nacos（本文件）   运行期可动态调整的**非密钥**治理参数
+#   优先级：Nacos（显式给出）> .env / 环境变量 > config 默认值
+#
+# 铁律：
+#   1. 白名单外的键一律忽略并告警，绝不生效；
+#   2. 密钥/口令/token/账号（db_*、redis_password、jwt_*、cos_*、api_key、
+#      langfuse_*_key、feishu_*、nacos_*）**永远不写在这里**，只留在环境变量；
+#   3. Nacos 自身连接参数只能来自环境变量（鸡生蛋），写在这里无效；
+#   4. 运行期删掉某个键 = 保留上一次已生效的值（不会自动回退到 .env）；
+#      要回到 .env 的值，重启进程即可。
+#
+# 生效时机分两类：
+#   A. 运行时热更（watcher 长轮询，秒级生效，无需重启）
+#   B. 仅启动期生效（bootstrap 拉取一次，改动需重启进程）
+# ============================================================
+
+# ------------------------------------------------------------
+# A. 可热更字段（运行中改完即生效）
+# ------------------------------------------------------------
+
+# ---- 超时体系（秒）----
+agent_llm_timeout_seconds: 60           # 单次 LLM 推理超时
+agent_tool_timeout_seconds: 30          # 单次工具调用总时长上限
+agent_task_timeout_seconds: 120         # 任务执行整体超时（非审批模式）
+agent_request_timeout_seconds: 180      # /api/agent/chat 主图执行整体超时
+agent_resume_timeout_seconds: 300       # 审批 / 追问恢复图执行整体超时
+agent_task_approval_timeout_seconds: 180 # 审批模式单次 invoke 墙钟上限
+
+# ---- SSE 背压 ----
+agent_sse_queue_maxsize: 1000           # 事件队列容量（0=无界，不推荐）
+agent_sse_put_timeout_seconds: 2.0      # 队列满时投递最长等待（超时丢弃）
+
+# ---- 思考过程与任务流式 ----
+agent_reasoning_enabled: true           # 是否请求并推送模型思考过程
+agent_reasoning_max_chars: 20000        # 单轮思考过程推送上限
+agent_task_streaming_enabled: true      # 任务分支是否流式输出
+agent_task_tool_events_enabled: true    # 是否推送工具调用进度事件
+
+# ---- 工具熔断 ----
+agent_circuit_enabled: true             # 熔断器总开关（false 仅统计不熔断）
+agent_circuit_min_calls: 10             # 失败率判定所需最小窗口调用量
+agent_circuit_failure_ratio: 0.5        # 时间窗口失败率阈值
+agent_circuit_cooldown_seconds: 60      # 熔断冷却期，到期进入半开探测
+agent_circuit_flush_interval_seconds: 1.0        # 熔断计数批量落库间隔
+agent_circuit_count_non_system_failure: true     # 参数/业务类失败是否计入统计口径
+agent_circuit_clear_last_error_on_success: true  # 成功调用是否清空 last_error
+
+# ---- 熔断恢复探测（调度开关需重启，不在本文件）----
+agent_probe_timeout_seconds: 30.0       # 单个工具探测调用超时上限
+agent_probe_exclude_tools: ask_user      # 探测排除的工具（交互式工具禁止重放）
+
+# ---- 意图快速通道 ----
+intent_gate_enabled: true               # 规则快速通道总开关
+intent_slash_enabled: true              # 斜杠命令本地处理总开关
+intent_trivial_keywords: ""             # 寒暄关键词表覆盖（空串=用内置默认表）
+intent_list_patterns_enabled: true      # 「有哪些X / 列出X」句式强信号开关
+intent_embed_threshold: 0.86            # 向量就近判定阈值（低于则回落 LLM）
+intent_llm_cache_confidence: 0.85       # LLM 结果进进程内缓存的置信度门槛
+
+# ---- 检索侧父子分段 / gold chunk ----
+parent_child_enabled: false             # 检索侧父块回填总开关
+parent_expand_max_chars: 8000           # 单次检索回填父块正文总预算
+segment_store_enabled: true             # 分段表（MySQL）作为父子关系事实源
+gold_chunk_boost_enabled: true          # gold 片段上移总开关
+gold_chunk_max_promote: 2               # gold 片段最多上移几位
+
+# ---- 缓存治理（初始化期注入的阈值/容量不在此处，改需重启）----
+cache_entity_check_enabled: true        # 命中实体一致性校验
+cache_intent_policy_enabled: true       # 意图驱动的缓存准入
+cache_ttl_short_seconds: 900            # chat / 时效类短 TTL
+cache_ttl_knowledge_seconds: 86400      # knowledge_base 分支答案缓存 TTL
+cache_embed_prefetch_enabled: true      # 入口预计算 query 双向量并复用
+
+# ---- 多意图串行化 × 上游上下文注入 ----
+agent_multi_intent_serial: true         # 多意图 {task, knowledge_base} 串行
+agent_task_kb_context_inject: true      # 上游知识分支上下文注入任务 Agent
+agent_task_kb_context_max_chars: 3000   # 注入段正文上限
+agent_task_history_inject: true         # 任务 Agent 注入最近历史对话
+agent_task_history_recent_num: 10       # 注入历史条数上限
+agent_task_thread_isolate: true         # 内层任务图使用独立 thread_id
+agent_push_final_response: true         # finalize 节点 SSE 兜底补推
+
+# ---- 任务迭代预算与循环防护 ----
+agent_model_call_limit_enabled: true    # LLM 调用预算总开关
+agent_model_call_thread_limit: 20       # 同一任务累计 LLM 调用上限（主闸门）
+agent_model_call_run_limit: 12          # 单次 invoke 内 LLM 调用上限（辅助闸门）
+agent_repeat_call_guard_enabled: true   # 同参重复调用守卫总开关
+agent_repeat_call_max: 3                # 同 tool+args 累计出现 N 次即强制收尾
+
+# ---- 删除策略 ----
+agent_delete_mode: logical               # physical（真删）| logical（标记删除）
+agent_delete_flag_column: ""             # 逻辑删除列名（留空=按候选集自动探测）
+agent_delete_flag_true_value: 1          # 标记「已删除」时写入的值
+
+# ---- 数据库工具 ----
+agent_db_allowed_tables: "user,conversation,conversation_message"  # 表白名单
+agent_query_max_rows: 50                 # 单次查询最大返回行数
+agent_insert_requires_approval: false    # 插入操作是否触发审批
+agent_db_table_name_fuzzy: true          # 表名单复数保守归一
+
+# ---- 文档摘要模型（仅模型名，非密钥）----
+document_summary_model: qwen-turbo
+
+# ---- 分块参数（仅影响新入库文档）----
+parent_chunk_size: 2000                  # 父块大小（字符）
+parent_chunk_overlap: 0                  # 父块重叠
+parent_full_max_chars: 10000             # full 模式单父块硬上限
+child_chunk_size: 350                    # 子块大小（检索单元）
+child_chunk_overlap: 50                  # 子块重叠
+file_default_separators: "\n\n,\n"       # 默认分隔符
+
+# ------------------------------------------------------------
+# B. Redis 连接拓扑（仅启动期生效，改动需重启）
+# ------------------------------------------------------------
+# ⚠️ redis_password / redis_sentinel_password **不在本文件**，只能来自环境变量。
+#    配置中心不承载任何口令。
+# redis_mode 决定走哪套参数：
+#   standalone → 用 redis_host / redis_port 直连
+#   sentinel   → 用 redis_sentinel_nodes + redis_sentinel_master
+redis_enabled: true
+redis_mode: standalone
+
+# ---- 单机直连（按环境填写）----
+redis_host: 172.30.248.199
+redis_port: 6379
+
+# ---- 通用 ----
+redis_database: 0                       # 逻辑库编号
+redis_commands_timeout_ms: 2000         # 建连 / 命令排队超时（毫秒）
+redis_command_timeout_ms: 2000          # 单条命令超时（毫秒）
+redis_shutdown_timeout_ms: 10000        # 连接池关闭等待（毫秒）
+redis_max_connections: 50               # 连接池上限
+
+# ---- Sentinel 模式备用（REDIS_MODE=sentinel 时才生效）----
+redis_sentinel_master: mymaster
+redis_sentinel_nodes: ""                # 节点列表，逗号分隔，如 "10.0.0.1:26379,10.0.0.2:26379"

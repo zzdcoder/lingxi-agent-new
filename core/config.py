@@ -7,7 +7,7 @@
 """
 
 import os
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -19,14 +19,17 @@ class Settings(BaseSettings):
     )
 
     # 数据库配置
+    # 口令默认留空：真实值只能来自 .env / 环境变量，禁止在代码里落弱口令兜底。
     db_host: str = "localhost"
     db_port: int = 3306
     db_name: str = "lingxi_agent"
     db_user: str = "root"
-    db_password: str = "123456"
+    db_password: str = ""
 
     # JWT 认证配置
-    jwt_secret_key: str = "lingxi-default-secret-key-change-in-production"
+    # 默认留空：生产（debug=False）未显式注入强密钥时由 _check_secrets 直接拒绝启动，
+    # 避免「用示例密钥签出的 token 在线上可用」这类事故。
+    jwt_secret_key: str = ""
     jwt_algorithm: str = "HS256"
     jwt_expires_hours: int = 24
 
@@ -339,8 +342,9 @@ class Settings(BaseSettings):
     db_pool_recycle_seconds: int = 1800        # 连接复用上限（秒），低于 MySQL wait_timeout，
                                                # 避免服务端单方面断连后客户端还在使用。
                                                # 该选项不经过 ping 路径，无上述兼容性问题
-    db_echo: bool = True                       # 是否打印 SQL（生产建议关闭：trace=0e7fc2dd93554f24
-                                               # 的日志里绝大部分是 SQL 回显，淹没真正有用的信息）
+    db_echo: bool = False                      # 是否打印 SQL（默认关闭：trace=0e7fc2dd93554f24
+                                               # 的日志里绝大部分是 SQL 回显，淹没真正有用的信息；
+                                               # 本地排障时在 .env 里显式置 true）
 
     # ---- §27 多意图串行化 × 上游上下文注入 ----
     #
@@ -441,6 +445,83 @@ class Settings(BaseSettings):
     def agent_db_allowed_table_list(self) -> list[str]:
         """将逗号分隔的表白名单解析为列表（过滤空项）。"""
         return [t.strip() for t in self.agent_db_allowed_tables.split(",") if t.strip()]
+
+    # ============================================================
+    # §39 配置中心（Nacos）连接参数
+    # ============================================================
+    # ⚠️ 以下连接参数**只能来自环境变量 / .env**（鸡生蛋问题）：
+    # 它们既不会从 Nacos 下发，也不得出现在配置中心里。
+    # 总开关默认 False：合入后行为与改造前逐字节一致，由各环境显式打开。
+    # 白名单内可热更的字段见 core/nacos_config.py::HOT_RELOADABLE_FIELDS。
+    nacos_enabled: bool = False                    # 配置中心总开关（False = 完全不连接 Nacos）
+    nacos_server_addresses: str = "127.0.0.1:8848" # 地址列表，多个用逗号分隔
+    nacos_namespace: str = ""                      # 命名空间 ID（空串 = public）
+    nacos_username: str = ""                       # 认证账号
+    nacos_password: str = ""                       # 认证口令（禁止落日志）
+    nacos_group: str = "DEFAULT_GROUP"             # 配置分组
+    nacos_data_id: str = "lingxi-agent.yml"        # 配置项 DataId（YAML 内容）
+    nacos_timeout_seconds: float = 3.0             # 单次拉取配置超时（秒）
+    nacos_fallback_check_interval_seconds: int = 300  # 兜底轮询间隔（秒）：watcher 不保证自愈时对账 md5
+    nacos_snapshot_dir: str = "./data/nacos"       # 快照根目录（内部再按 pid 隔离）
+
+    # ============================================================
+    # Redis 连接参数（支持 单机 standalone / 哨兵 sentinel 两种模式）
+    # ============================================================
+    # 本期接入范围：**连接 + 健康检查**，不迁移验证码、不提前接入限流。
+    # 口令同样只能来自环境变量 / Nacos（启动期下发），默认关闭。
+    # 模式由 redis_mode 决定：standalone 用 host/port 直连；sentinel 走节点列表 + master 名。
+    redis_enabled: bool = False                    # Redis 总开关（False = 完全不连接）
+    redis_mode: str = "standalone"                  # 接入模式：standalone | sentinel
+    redis_host: str = "127.0.0.1"                   # 单机模式主机
+    redis_port: int = 6379                          # 单机模式端口
+    redis_database: int = 0                        # 逻辑库编号
+    redis_commands_timeout_ms: int = 10000         # 建连 / 命令排队超时（毫秒）→ socket_connect_timeout
+    redis_command_timeout_ms: int = 60000          # 单条命令超时（毫秒）→ socket_timeout
+    redis_shutdown_timeout_ms: int = 10000         # 连接池关闭等待（毫秒）
+    redis_sentinel_master: str = "mymaster"        # 主节点名（Sentinel 中配置的 master）
+    redis_password: str = ""                       # 数据节点口令（禁止落日志）
+    redis_sentinel_password: str = ""              # Sentinel 节点口令（禁止落日志）
+    redis_sentinel_nodes: str = "127.0.0.1:26379"  # Sentinel 节点列表，多个用逗号分隔
+    redis_max_connections: int = 50                # 连接池上限
+
+    @property
+    def redis_sentinel_node_list(self) -> list[tuple[str, int]]:
+        """将逗号分隔的 Sentinel 节点串解析为 [(host, port), ...]（跳过非法项）。"""
+        nodes: list[tuple[str, int]] = []
+        for raw in (self.redis_sentinel_nodes or "").split(","):
+            item = raw.strip()
+            if not item:
+                continue
+            host, sep, port_str = item.rpartition(":")
+            if not sep or not host:
+                continue
+            try:
+                nodes.append((host, int(port_str)))
+            except ValueError:
+                continue
+        return nodes
+
+    @model_validator(mode="after")
+    def _check_secrets(self) -> "Settings":
+        """
+        生产环境（`debug=False`）必须显式注入强 JWT 密钥。
+
+        密钥只允许来自 `.env` / 环境变量：配置中心不承载任何密钥，代码里也不留
+        可用的默认值。校验放在实例化期，让「忘记配」在启动瞬间暴露，而不是等
+        线上用示例密钥签出的 token 被长期沿用。
+        """
+        insecure = {
+            "",
+            "lingxi-default-secret-key-change-in-production",
+            "change-me",
+            "secret",
+            "123456",
+        }
+        if not self.debug and (self.jwt_secret_key or "").strip() in insecure:
+            raise ValueError(
+                "JWT_SECRET_KEY 未配置或仍为示例值：DEBUG=false 时必须通过环境变量注入强密钥"
+            )
+        return self
 
 
 settings = Settings()

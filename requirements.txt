@@ -139,3 +139,19 @@ langfuse>=5,<6
 #       且 `scripts/smoke_langfuse_integration.py` 与 `scripts/smoke_observability.py` 全绿。
 opentelemetry-sdk==1.45.1
 opentelemetry-exporter-otlp-proto-grpc==1.45.1
+
+# ============================================
+# 12. 配置中心（Nacos）与 Redis（Sentinel）
+# ============================================
+# 配置中心客户端：**必须锁 v1（HTTP 长轮询）可用的版本**。
+# 3.2.0 已移除顶层 `import nacos; NacosClient`（全部迁到 v2 gRPC 命名空间），
+# 而本仓 §39.3 要求的是可在 import 期同步 bootstrap 的 v1 同步 API，故锁 2.0.11。
+nacos-sdk-python==2.0.11
+# Nacos 配置内容为 YAML（可注释）；本仓显式依赖，不靠 sdk 的传递依赖兜底。
+pyyaml==6.0.3
+# Redis 异步客户端：Sentinel 模式连接 + 健康检查（§39 配套）。
+redis==8.2.0
+# 版本钉死：python-jose[cryptography] 要求 pyasn1>=0.4.1,<0.5.0。
+# 若放开上限，解析器会拉到 0.6.x 造成 `pip check` 冲突。
+pyasn1==0.4.8
+pyasn1-modules==0.4.1

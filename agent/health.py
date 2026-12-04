@@ -62,6 +62,12 @@ async def collect_health(session_factory) -> Dict[str, Any]:
     # 6. Langfuse 追踪（§31）
     components["langfuse"] = _probe_langfuse()
 
+    # 7. 配置中心（§39：Nacos 连通性 / 覆盖来源 / 配置指纹）
+    components["nacos"] = _probe_nacos()
+
+    # 8. Redis Sentinel（§39 配套：本期仅连接 + 健康检查）
+    components["redis"] = await _probe_redis()
+
     overall = STATUS_DOWN if components["database"] == STATUS_DOWN else STATUS_OK
     if any(
         c.get("status") != STATUS_OK
@@ -134,6 +140,72 @@ def _probe_langfuse() -> Dict[str, Any]:
     if snap.get("auth_ok") is False:
         return {"status": STATUS_DEGRADED, "detail": f"{detail}；启动连通性校验失败，追踪可能不上报"}
     return {"status": STATUS_OK, "detail": detail}
+
+
+def _probe_nacos() -> Dict[str, Any]:
+    """
+    探测配置中心状态（§39）。
+
+    **只读进程内快照**，不发起网络请求：连通性在 bootstrap / 兜底对账 / watcher
+    回调里维护，健康巡检不额外压 Nacos。
+
+    状态语义：
+    - 未启用 → ok（合法配置，不是故障）；
+    - 已启用但不可达 → degraded（当前回落 .env，需人工确认）；
+    - 已启用且可达 → ok，并给出覆盖来源与配置指纹（**不返回任何配置值**）。
+    """
+    try:
+        from core.nacos_config import snapshot
+
+        snap = snapshot()
+    except Exception as e:
+        return {"status": "unknown", "detail": f"读取配置中心状态失败: {str(e)[:120]}"}
+
+    if not snap.get("enabled"):
+        return {"status": STATUS_OK, "detail": "未启用（nacos_enabled=False）"}
+    if not snap.get("connected"):
+        return {"status": STATUS_DEGRADED, "detail": "已启用但连接不可用，当前回落 .env"}
+
+    detail = (
+        f"source={snap.get('source')} "
+        f"applied={len(snap.get('applied_keys') or [])} "
+        f"md5={snap.get('config_md5')} "
+        f"watcher={'on' if snap.get('watcher_started') else 'off'}"
+    )
+    return {"status": STATUS_OK, "detail": detail}
+
+
+async def _probe_redis() -> Dict[str, Any]:
+    """探测 Redis Sentinel 连通性（PING 主节点，带超时）。"""
+    import asyncio
+
+    try:
+        from core.redis_client import ping_redis, snapshot
+
+        snap = snapshot()
+    except Exception as e:
+        return {"status": "unknown", "detail": f"读取 Redis 状态失败: {str(e)[:120]}"}
+
+    if not snap.get("enabled"):
+        return {"status": STATUS_OK, "detail": "未启用（redis_enabled=False）"}
+
+    try:
+        ok = await asyncio.wait_for(ping_redis(), timeout=_PROBE_TIMEOUT)
+    except asyncio.TimeoutError:
+        return {"status": STATUS_DEGRADED, "detail": f"PING 超时(>{_PROBE_TIMEOUT}s)"}
+    except Exception as e:
+        return {"status": STATUS_DEGRADED, "detail": str(e)[:200]}
+
+    if not ok:
+        return {"status": STATUS_DEGRADED, "detail": "已启用但连接不可用（降级为未连接）"}
+    if snap.get("mode") == "sentinel":
+        target = f"master={snap.get('master')}"
+    else:
+        target = f"{snap.get('host')}:{snap.get('port')}"
+    return {
+        "status": STATUS_OK,
+        "detail": f"mode={snap.get('mode')} {target} db={snap.get('database')}",
+    }
 
 
 def _probe_checkpointer() -> Dict[str, Any]:

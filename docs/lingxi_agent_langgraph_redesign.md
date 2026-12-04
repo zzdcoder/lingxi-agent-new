@@ -4975,3 +4975,174 @@ LLM 合并实际做的只是「去重 + 加过渡词」，而代价是一次输�
 - **连接池 non-checked-in 告警**（§25.11 E10）：未根治，需把超时下沉到服务端；
 - **`search_knowledge` 的 `k` 归一化**（建议项）：`k` 由模型自由传（1~10），
   而 `top_k` 是检索缓存的**强过滤维度** → 参数漂移即 miss，建议钳制到固定档位。
+
+---
+
+## §39 配置中心（Nacos）：可热更配置的集中下发（2026-12-04）
+
+> 方案文档（含部署模板、白名单逐项核验、验收清单）：`docs/nacos_config_management_design.md`
+> 本节为**主设计文档口径的定稿记录**；限流方案 `docs/rate_limiting_design.md` §7.7 已同步改为 Nacos。
+
+### 39.1 起因：配置靠「改 `.env` + 重启 8 进程」
+
+| 现状 | 代价 |
+|---|---|
+| 配置唯一入口是 `core/config.py` 的 `settings` 单例（pydantic-settings），全仓 **202 处引用 / 36 个文件** | 改一个阈值要改 `.env` → 重启 → 8 个进程逐台生效 |
+| `extra="ignore"`：`.env` 写错键名**不报错** | 误配静默失效，排查成本高 |
+| 无变更留痕 | 「谁改的、改了什么、为什么」只能靠人肉记忆 |
+| 线上应急动作（调超时、放宽熔断阈值）必须重启 | 应急窗口被重启时间占用 |
+
+**目标**：可热更的开关/阈值/超时/采样率**不重启即可生效**（8 进程最终一致）；配置有唯一权威源与变更留痕；Nacos 故障**绝不阻断启动**；敏感信息**永不进配置中心**；合并后默认行为与改造前逐字节一致。
+
+**非目标**：不做服务注册发现、不做限流计数（仍归 Redis）、不做 Prompt 托管、不做灰度/按用户下发、**不改造 202 处 `settings.x` 的读取写法**。
+
+### 39.2 关键决策（实施时不得偏离）
+
+| # | 决策 | 依据 |
+|---|---|---|
+| 1 | 服务端 **Nacos 2.5.5**，不用 3.x | 3.x 需 Java 17、控制台迁 8080；Python SDK 官方声明支持「Nacos 2.x」 |
+| 2 | 客户端 `nacos-sdk-python`，**用 v1（HTTP 长轮询）API，不用 v2（gRPC）** | 见 §39.3 |
+| 3 | **只有白名单字段进 Nacos**，双准入：① 非敏感 ② 所有读取点在函数体内 | 见 §39.4 |
+| 4 | 优先级：**Nacos（白名单内且显式给出）> 环境变量/`.env` > 代码默认值**；白名单外的键**忽略 + 告警** | 防误配、防敏感项被塞进配置中心 |
+| 5 | Nacos 自身连接参数（地址/namespace/group/dataId/账号/开关）**只能来自环境变量** | 鸡生蛋问题 |
+| 6 | 覆盖动作**只写 `settings` 实例属性**，不改 `Settings` 类定义与默认值 | 保证「关掉 Nacos 即回到改造前」 |
+| 7 | Nacos 不可用 → 回落 `.env` + 默认值，**不阻断启动** | 与既有 `init_langfuse` 失败降级同风格 |
+| 8 | 总开关 `nacos_enabled` **默认 `False`** | 合并后零行为变化，由配置逐台打开 |
+| 9 | **配置中心取代限流方案原「ZooKeeper 仅作配置中心」** | 本仓无任何 ZK 运行时代码，纯设计层替换；限流阈值统一由 Nacos 下发 |
+
+### 39.3 为什么客户端必须选 v1（源码事实，非偏好）
+
+```
+进程启动
+  ├─ import app.main
+  │    ├─ settings = Settings()                          ← 读 .env
+  │    ├─ init_langfuse(settings.langfuse_*)             ← 【import 期就读 settings】
+  │    ├─ core.database: create_async_engine(settings.db_*)  ← 【import 期】
+  │    └─ 其它模块级单例
+  └─ lifespan(app)        ← v2（异步 gRPC）客户端唯一能初始化的地方
+```
+
+v2 客户端与创建它的 event loop 绑定，只能在 `lifespan` 里初始化，而 `lifespan` **晚于**所有 import 期初始化 ⇒ 选 v2 则 `langfuse_*`、`db_*` 及一切模块级单例**永远无法被覆盖**，除非把既有初始化整体搬进 `lifespan`（改动面大、违反最小改动原则）。
+
+选 v1 则可在 `app/main.py` 中 `settings` 实例化之后、`init_langfuse` **之前**插入一次同步 bootstrap，用几行代码把覆盖插到所有读取之前。代价（回调在独立线程、8 进程 8 个长轮询线程、watcher 不保证自愈）由「回调内只做解析+校验+赋值」「兜底定时校验」对冲。
+
+### 39.4 热更白名单：边界由「读取时机」决定，不是由「敏感度」决定
+
+**准入规则**：R1 非敏感（无密钥/口令/token/连接串/账号）**且** R2 该字段在仓库中的**所有**读取点都在函数体内（不在导入期/初始化期/默认参数/类属性）。每个候选字段必须先 `grep -rn "settings\.<field>" --include=*.py .` 核验 R2。
+
+**禁入清单（永远留在环境变量）**：`db_*`、`jwt_secret_key`、`cos_secret_id/key`、`api_key`、`langfuse_public_key/secret_key`、`feishu_app_secret/encrypt_key/verification_token`、Nacos 自身 `nacos_*`。
+
+**已核实的冻结点**（决定「仅启动期生效 / 需重启」）：
+
+| 位置 | 冻结内容 | 处置 |
+|---|---|---|
+| `agent/approval/approval_service.py:50` | `APPROVAL_WAIT_TIMEOUT` 模块级常量 | 要热更须改他人代码 → **须先确认** |
+| `api/routes/knowledge.py:53` | `SUMMARY_SOURCE_MAX_CHARS` 模块级常量 | 同上 |
+| `prompt/prompt_storage.py:251` | `TASK_AGENT_SYSTEM_PROMPT` 导入期拼接 | 建议**本期不改**（影响 Agent 行为） |
+| `core/database.py:87-91` | 连接池参数进 engine | **不进白名单** |
+| `rag/semantic_cache.py:195-224` | `init_semantic_cache()` 注入阈值 | **不进白名单**（改阈值需重启） |
+| `app/main.py:49-74` | 模块级 `init_langfuse` | bootstrap 必须在它**之前**；故 `langfuse_*` 启动期可覆盖、热更不可 |
+
+**校验模型禁止裸 `setattr`**：`Settings` 未开 `validate_assignment`，直接赋值会把字符串塞进 int 字段且永不报错。必须用独立 `NacosOverrides(BaseModel, extra="forbid")` 做类型 + 键名白名单校验；**校验失败整体放弃本次覆盖、保留旧值 + 告警**，绝不出现部分生效的中间态。
+
+**两个覆盖阶段（实施定稿）**：
+
+| 阶段 | 允许覆盖的集合 | 说明 |
+|---|---|---|
+| `bootstrap()`（启动期，`_apply_content(..., allowed=BOOTSTRAP_FIELDS)`） | `HOT_RELOADABLE_FIELDS ∪ BOOTSTRAP_ONLY_FIELDS` | 连接类字段在 lifespan 初始化之前落地，故启动期可覆盖 |
+| `watcher` / `recheck` 兜底（运行期，`allowed=HOT_RELOADABLE_FIELDS`） | 仅热更白名单 | 运行期改连接字段会导致连接池与新参数不一致，**必须等重启** |
+
+`BOOTSTRAP_ONLY_FIELDS` 定为 **Redis 连接拓扑 11 个字段**（`redis_enabled/mode/host/port/database/*_timeout_ms/sentinel_master/sentinel_nodes/max_connections`）：Redis 客户端在 `lifespan` 才初始化（晚于 bootstrap），故启动期下发生效；运行期只改参数不重建池没有意义。DB 字段**不纳入**：`core/database.py` 在导入期即 `create_async_engine`，URL 读的是 `os.getenv`，Nacos 覆盖根本进不去，纳入只会制造「看似热更实则没变」的假象。
+
+> **密钥零落配置中心**：`redis_password` / `redis_sentinel_password` 已从 `BOOTSTRAP_ONLY_FIELDS` 移除，也**不得**出现在 `NacosOverrides` 声明中 —— Nacos 只承载非密钥的连接拓扑，口令永远只来自环境变量。
+
+### 39.5 接入点（唯一新增文件 + 一处插入）
+
+| 位置 | 内容 |
+|---|---|
+| `core/nacos_config.py`（**新增**） | `bootstrap()` / `start_watcher()` / `snapshot()` / `shutdown()`，职责单一：取 YAML → 校验 → 覆盖白名单字段 → 注册监听 |
+| `app/main.py` | `settings` 实例化之后、`init_langfuse` 之前调用 `bootstrap()`；`lifespan` 启动 `start_watcher()`、关闭 `shutdown()` |
+| `requirements.txt` | `nacos-sdk-python==2.0.11`（**实测结论**：3.2.0 已移除顶层 `import nacos; NacosClient`，全部迁到 v2 gRPC 命名空间，不满足 §39.3 的 v1 同步 API 要求；2.0.11 可用）+ 显式声明 `pyyaml`；安装后 `pip check` |
+| 私有 pypi | 同步 `nacos-sdk-python` 全部传递依赖（含 `grpcio` 的 Linux + Windows 双平台 wheel） |
+| 部署 | `deploy/nacos/docker-compose.yml`（与 `deploy/langfuse/` 同风格）；不用 `latest` 标签；生产必须 `NACOS_AUTH_ENABLE=true` 并替换默认 token；端口只对内网开放 |
+
+> **冒烟必须断言「`init_langfuse` 收到的是覆盖后的值」**：bootstrap 插错位置不会有任何报错，只会**静默不生效**。
+
+### 39.6 8 进程下的三个坑
+
+| # | 坑 | 处置 |
+|---|---|---|
+| 1 | v1 客户端默认写 `${cwd}/nacos-data/snapshot`，8 worker 同 cwd → 并发写同一快照文件，Nacos 宕机时可能读到坏配置 | 快照/failover 目录**按 pid 隔离**（`./data/nacos/<pid>/`）+ `.gitignore` |
+| 2 | 8 进程各自收到推送，存在秒级不一致窗口 | 接受最终一致；用 `/health?detailed` 的 `config_md5` 观测 |
+| 3 | 8 份日志交错无法区分进程 | 日志必须带 `pid`（或 worker id）；**禁止打印配置全文与任何值**，只打键名与原因 |
+| 4 | **Windows 下 `spawn` 重入**：v1 SDK 的 watcher 内部用 `multiprocessing.Manager/Queue`，`spawn` 子进程会重新 import 主模块 | 所有入口/脚本必须有 `if __name__ == "__main__":` 保护（`run.py` 已有），否则注册监听时抛进程重入异常；Linux fork 不受影响 |
+| 5 | 运行期热更 Redis 连接字段 | 见 §39.4 两阶段表：watcher 阶段只接受热更白名单，连接字段被忽略并告警，**等重启生效** |
+
+### 39.7 可观测与回滚
+
+- 指标（沿用 `agent/observability.py::metrics`）：`nacos.apply` / `nacos.unknown_key` / `nacos.bootstrap_failed` / `nacos.watcher_lost`。
+- `/health?detailed` 新增 `nacos` 段：`{enabled, connected, source, applied_keys, config_md5, applied_at}`；**连续请求比对 `config_md5` 即可验证 8 进程一致性**。
+- 兜底：每 `nacos_fallback_check_interval_seconds`（默认 300s）`get_config()` 拉一次比对 md5，不一致则重新覆盖（v1 watcher 在服务端重启后不保证自愈）。
+- 回滚：单字段走 Nacos 历史版本（秒级）→ 清空配置（秒级）→ `nacos_enabled=false` + 重启（分钟级）→ 停容器（立即回落 `.env`）。
+
+### 39.8 待确认事项（实施前必须逐条确认）
+
+1. `nacos-sdk-python` 3.2.0 是否仍含 v1 模块（安装后 `python -c "import nacos; print(nacos.NacosClient)"` 实测；不可用退 2.0.11）。
+2. Nacos 存储：内嵌 Derby 还是接 MySQL（建议同实例不同库 `nacos_config`）。
+3. §39.4 的 3 处冻结点是否允许改他人代码（不改则对应字段「仅启动期生效」）。
+4. YAML（可注释，需显式声明 `pyyaml`）还是 JSON（零新增依赖）。
+5. 白名单最终清单：候选需按 R2 逐字段核验后定稿。
+6. Nacos 部署位置（同机 / 独立主机 / 与 Langfuse 同 compose）与端口暴露策略。
+7. 是否启用配置变更权限分离（生产建议应用账号**只读**）。
+
+### 39.9 验收要点
+
+`scripts/smoke_nacos_config.py`（沿用 `scripts/smoke_*.py` 风格），要点：`nacos_enabled=false` 时零连接且 `settings` 逐字段与改造前一致；bootstrap 早于 `init_langfuse`；白名单覆盖类型正确；白名单外键被忽略并告警；非法类型整体不覆盖且旧值保留；Nacos 不可达可正常启动（`source=local`）；8 worker 的 `config_md5` 全部一致；快照目录按 pid 隔离；`pip check` 通过；私有源已同步双平台 wheel；敏感字段不出现在 Nacos；日志无配置全文。
+
+### 39.10 实施与验证记录（2026-12-04）
+
+| 验证项 | 结果 |
+|---|---|
+| 依赖 | `.venv` 已装 `nacos-sdk-python==2.0.11` / `pyyaml==6.0.3` / `redis==8.2.0`，`pip check` 无冲突 |
+| Nacos 连通性（10.241.255.99:30011，账号 nacos） | 获取 AccessToken 成功，`get_config` 正常；当前无 `lingxi-agent.yml` → `source=local` 回落 `.env`，不阻断启动 |
+| 热更链路 | 已实测发布配置后值 60→90→120 自动生效（watcher 长轮询） |
+| 两阶段覆盖 | `_apply_content(allowed=HOT_RELOADABLE_FIELDS)` 忽略 `redis_host` 但接受 `agent_llm_timeout_seconds`；`allowed=BOOTSTRAP_FIELDS` 时 `redis_host` 生效 |
+| Redis 单机直连 | `172.30.248.199:6379` + 口令，`init_redis()=True`、`ping_redis()=True`；失败路径降级为未连接、不阻断启动 |
+| YAML 模板 | `deploy/nacos/lingxi-agent.yml`：**74 个键**（63 热更 + 11 Redis 启动期拓扑），全部通过白名单、`Settings` 字段与类型校验；**不含任何口令** |
+
+### 39.11 三层配置分层（企业级定稿，2026-12-04）
+
+**一句话原则**：`config.py` 只放「任何环境都能安全启动的中性默认值」；`.env` 只放「密钥 + 跨环境差异 + 导入期冻结项」；Nacos 只放「运行期可调的非密钥治理参数」。
+
+| 层 | 载体 | 准入判据 | 变更生效 |
+|---|---|---|---|
+| 类型安全默认值 | `core/config.py` | 中性值，缺失时系统仍可启动；**不含**真实地址、口令、密钥 | 随代码发布 |
+| 环境变量 | `.env.dev` / `.env.pro`（模板 `.env.example`） | ① 密钥/口令/token/账号 ② 跨环境拓扑差异 ③ 导入期消费、无法热更 | 重启进程 |
+| 配置中心 | Nacos `lingxi-agent.yml` | ① 非敏感 ② 全部读取点在函数体内（运行期可热更） | watcher 秒级 / 连接类需重启 |
+
+**判据口诀**：密钥 → env；导入期消费 → env；跨环境拓扑差异 → env；运行期非密钥可调 → Nacos。
+
+**逐域落位**：
+
+| 配置域 | 落位 | 说明 |
+|---|---|---|
+| DB / JWT / COS / DashScope / 飞书 / Langfuse 密钥 | **env** | 敏感，永不下发 |
+| Nacos 自身连接（`nacos_*`） | **env** | 鸡生蛋；配置中心不可能下发自己的地址 |
+| Redis 口令 / Sentinel 口令 | **env** | 敏感 |
+| Qdrant / BM25 / 向量维度 | **env** 或 config 默认 | 跨环境拓扑差异 |
+| 语义缓存阈值/容量、审批等待、Langfuse、意图 LLM 参数、熔断调度与落库阈值 | **env** | 读取点在导入期/初始化期/进程级单例，热更无效 |
+| 超时体系、SSE 背压、思考与流式、熔断/探测治理、意图快速通道、检索与缓存治理、多意图/上下文注入、迭代预算、删除与 DB 工具、摘要模型、分块参数 | **Nacos** | 全部读取点在函数体内，热更安全 |
+| Redis 连接拓扑（host/port/db/timeouts/sentinel） | **Nacos（bootstrap 一次）** | lifespan 晚于 bootstrap，启动期下发生效；运行期不可改 |
+
+**默认安全值收紧（同一批次完成）**：
+
+| 字段 | 旧默认 | 新默认 | 理由 |
+|---|---|---|---|
+| `db_password` | `"123456"` | `""` | 代码里不留可用弱口令；真实值只来自 env |
+| `jwt_secret_key` | 示例密钥 | `""` + 启动校验 | `DEBUG=false` 时为空或示例值 → 实例化期直接拒绝启动，避免示例密钥签出的 token 在线上可用 |
+| `db_echo` | `true` | `false` | 生产默认不打印 SQL；本地排障时在 `.env` 显式置 true |
+
+**模板与一致性保障**：
+
+- `.env.example`：三层分区模板（A 必填密钥/连接、B 拓扑与冻结项、C Nacos 管理清单），新环境复制改名即可。
+- `core/nacos_config.py` 导入时自检 `BOOTSTRAP_FIELDS - NacosOverrides.model_fields`：白名单新增字段但漏声明校验模型时立即告警，避免「下发即整份配置被放弃」的隐性故障。
