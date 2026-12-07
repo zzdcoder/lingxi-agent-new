@@ -5146,3 +5146,111 @@ v2 客户端与创建它的 event loop 绑定，只能在 `lifespan` 里初始�
 
 - `.env.example`：三层分区模板（A 必填密钥/连接、B 拓扑与冻结项、C Nacos 管理清单），新环境复制改名即可。
 - `core/nacos_config.py` 导入时自检 `BOOTSTRAP_FIELDS - NacosOverrides.model_fields`：白名单新增字段但漏声明校验模型时立即告警，避免「下发即整份配置被放弃」的隐性故障。
+
+---
+
+## 40. 限流与成本预算（2026-12-07）
+
+> 设计依据：`docs/rate_limiting_design.md`。本节记录落地结果、与设计文档的差异和未覆盖项。
+
+### 40.1 已实现范围
+
+| 层 | 能力 | 落点 |
+|---|---|---|
+| L1 限流 | 令牌桶（Lua 原子脚本，Redis Hash 存 `tokens/ts`） | `core/rate_limit.py` |
+| L1 限流 | SSE 并发槽（ZSET，score = 过期时间，进程崩溃后自动回收） | `core/rate_limit.py` |
+| L1 限流 | 接入 4 个接口：`/api/agent/chat`、`/api/conversations/chat`（用户级 + 全局 + 并发槽）、`/api/file/process`（用户级）、`/api/auth/login`（按客户端 IP） | 对应 `api/routes/*.py` |
+| L2 预算 | 按用户 / 日的 token 配额：请求开始预检，每次 LLM 调用结束后累加 | `core/rate_limit.py`、`core/llm.py` |
+| 前端 | 识别 429 / 503 限流契约，展示提示气泡 | `services/llm.ts`、`hooks/useChat.ts`、`components/MessageBubble.tsx` |
+
+审批与追问的恢复接口按设计豁免（前台已占用并发槽）。Nginx 边缘限流不在本次范围，配置片段见设计文档 §6。
+
+### 40.2 判定顺序与拒绝契约
+
+每个对话请求依次经过三道闸门，全部在流开始之前完成，任一道拒绝都不会留下半截回答：
+
+```
+令牌桶（用户级 → 接口全局）→ 并发槽（用户级 → 全站级）→ 成本预算预检
+```
+
+拒绝时后端返回如下响应，前端据此渲染气泡：
+
+```json
+HTTP 429
+Retry-After: 12
+{ "detail": { "code": "RATE_LIMITED", "scope": "api_chat", "retry_after": 12 } }
+```
+
+| code | HTTP | 含义 | 前端文案 |
+|---|---|---|---|
+| `RATE_LIMITED` | 429 | 发送过于频繁 | 发送得太快了，N 秒后再试 |
+| `CONCURRENCY_LIMITED` | 429 | 同一用户并发对话已满 | 你还有正在处理的对话，请等它结束后再发送 |
+| `GLOBAL_CONCURRENCY_LIMITED` | 429 | 全站并发已满 | 当前使用人数较多，N 秒后再试 |
+| `BUDGET_EXCEEDED` | 429 | 当日 token 额度用尽（`budget_mode=reject`） | 今日的使用额度已用完，明天零点自动重置 |
+| `BUDGET_UNAVAILABLE` | 503 | 预算用量读取失败（成本预算读取失败即拒绝） | 额度校验服务暂时不可用，N 秒后重试 |
+
+### 40.3 Redis 键规范
+
+| 键 | 类型 | TTL | 用途 |
+|---|---|---|---|
+| `rl:tb:v1:{scope}:{dim}:{id}` | Hash | `burst / rate` 秒 + 1 秒 | 令牌桶 |
+| `rl:cc:v1:api_chat:user:{uid}` | ZSET | 最长单次对话时长 + 60 秒 | 用户级并发槽 |
+| `rl:cc:v1:global:global` | ZSET | 同上 | 全站并发槽 |
+| `rl:bg:v1:token:user:{uid}:{yyyymmdd}` | String | 次日 00:05（北京时间） | 日 token 用量 |
+
+所有键均带 TTL，没有永久键。
+
+### 40.4 降级策略
+
+| 场景 | 行为 |
+|---|---|
+| Redis 不可用或脚本超时（L1） | `rate_limit_fail_open=true` 时放行并打点；`false` 时拒绝 |
+| Redis 不可用（L2 预检） | 一律拒绝，返回 503 `BUDGET_UNAVAILABLE` |
+| token 记账失败 | 不阻断业务，只打点 |
+| 观察模式 `rate_limit_dry_run=true` | 只打点和记日志，任何情况都不拒绝 |
+| 总开关 `rate_limit_enabled=false` | 完全不访问 Redis，行为与改造前一致 |
+
+### 40.5 配置项
+
+全部为 `rate_limit_*`，属于运行期可调参数，由 Nacos 热更新下发，模板见 `deploy/nacos/lingxi-agent.yml`；未接入 Nacos 时使用 `core/config.py` 的默认值。
+
+- **总开关**：`rate_limit_enabled`（默认 `false`）、`rate_limit_dry_run`（默认 `true`）、`rate_limit_fail_open`、`rate_limit_redis_timeout_ms`
+- **对话接口**：`rate_limit_api_chat_{enabled,rate,burst,concurrent,global_rate,global_burst}`、`rate_limit_global_concurrent`
+- **文件处理**：`rate_limit_file_process_{enabled,rate,burst}`
+- **登录**：`rate_limit_auth_login_{enabled,rate,burst}`
+- **成本预算**：`rate_limit_default_tier`、`rate_limit_daily_token_{free,pro}`、`rate_limit_budget_mode`（`warn` / `reject` / `downgrade`）、`rate_limit_downgrade_model`
+
+`rate` 的单位统一为「每秒补充的令牌数」。`rate` 或 `concurrent` 小于等于 0 时该项不参与判定。
+
+### 40.6 与设计文档的差异
+
+| 项 | 设计文档 | 实际落地 | 原因 |
+|---|---|---|---|
+| 阈值存放 | 独立 dataId `lingxi-agent-ratelimit.yaml`，`policies:` 嵌套 | 平铺为 `rate_limit_*` 键，放进现有 dataId | 与 §39 三层配置模型及 Nacos 配置管理设计一致，直接复用现有白名单、校验和热更新 |
+| 阈值读取 | 进程内缓存 30 秒 | 每次请求按次读取 `settings` | 字段已全部在热更新白名单内，无需再引入缓存层 |
+| Redis 客户端 | 限流模块自建客户端 | 复用 `core/redis_client.py` 的共享客户端 | 不新增连接池，`app/main.py` 无需改动 |
+| 客户端 IP | 取 `X-Forwarded-For` | 取 `X-Forwarded-For` 的**最后一个**条目，没有该头时取直连地址 | 第一个条目可以由客户端伪造，攻击者能够轮换 IP 绕过登录限流 |
+| 用户档位 | 读取 `users` 表的档位字段 | 统一取 `rate_limit_default_tier` | 避免改动表结构，后续加字段时可再接入 |
+| 拒绝响应 | 429 JSON | 429 JSON；预算读取失败为 503 | 读取失败不属于「请求过多」 |
+
+### 40.7 未覆盖项
+
+- **审批、追问恢复轮次的 token 不计入预算。** 恢复任务由独立的决策接口触发，没有绑定发起用户。
+- **意图识别和旧版对话服务的模型调用没有挂用量回调。** 主对话接口不受影响。
+- **旧版 `/api/conversations/chat` 按输出字符数 × 0.6 估算 token**，指标里以 `ratelimit.tokens_estimated` 标记，属于估算值。
+- **日任务数配额**（设计文档 §8 基线表中的 20 / 200）未实现。
+- **流式响应没有返回 usage 时按字符数估算**（设计文档允许），估算比例是否准确需要在观察模式下校准。
+- **客户端在流开始前就断开时，并发槽要等到 TTL 过期才回收**（TTL 覆盖审批等待时长，最长约 2 小时）。正常断流会在流结束时立即释放。
+
+### 40.8 上线步骤
+
+1. 确认 `REDIS_ENABLED=true`，在 Nacos 中设置 `rate_limit_enabled=true`、`rate_limit_dry_run=true`，观察一到两周，指标为 `ratelimit.dry_run.{scope}.{code}`。
+2. 根据观察数据校准阈值，把 `rate_limit_dry_run` 改为 `false`，开始正式拒绝。
+3. 预算先保持 `rate_limit_budget_mode=warn`，观察 `llm.tokens` 的分布后再决定是否改为 `reject`。
+4. 需要回滚时把 `rate_limit_enabled` 改为 `false`，或者单独关闭某个 `*_enabled`，无需重启。
+
+### 40.9 验证记录（2026-12-07）
+
+- 令牌桶、全局限速、并发槽（含被拒时回滚已占槽位）、预算（超额拒绝、降级、仅告警）、Redis 不可用、观察模式、客户端 IP 解析：连接开发 Redis 冒烟全部通过，测试键已清理。
+- 通过应用直接请求 4 个接口，确认限流生效、429 响应体与上表一致、总开关关闭后不再访问 Redis。
+- 前端：类型检查与构建通过；在浏览器中确认 5 种提示气泡正常渲染，429 和 503 进入限流回调，401 等普通错误不受影响。
