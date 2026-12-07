@@ -40,6 +40,7 @@ from typing import Any, Optional
 from langchain_openai import ChatOpenAI
 
 from core.config import settings
+from core.rate_limit import usage_handler
 
 logger = logging.getLogger(__name__)
 
@@ -150,5 +151,8 @@ def get_chat_model(
         extra_body.setdefault("enable_thinking", True)
         params["extra_body"] = extra_body
 
+    # 成本预算：每次 LLM 调用结束后把 token 用量记入发起用户的日配额。
+    # 回调按调用时的上下文识别用户，模型实例即使被缓存也不会把用量记错人。
+    params["callbacks"] = [*(kwargs.pop("callbacks", None) or []), usage_handler]
     params.update(kwargs)
     return ThinkingChatOpenAI(**params)

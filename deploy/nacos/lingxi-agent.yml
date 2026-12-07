@@ -118,6 +118,42 @@ child_chunk_size: 350                    # 子块大小（检索单元）
 child_chunk_overlap: 50                  # 子块重叠
 file_default_separators: "\n\n,\n"       # 默认分隔符
 
+# ---- 限流与成本预算（docs/rate_limiting_design.md；阈值调整即时生效）----
+# 计数全部落 Redis，8 个 worker 共享；本组只放阈值，不含任何密钥。
+# 上线节奏：rate_limit_enabled=true + rate_limit_dry_run=true 观察一到两周，
+# 按观察数据校准阈值后，再把 rate_limit_dry_run 改为 false 正式拒绝。
+# 紧急回滚：把 rate_limit_enabled 改为 false（或单独关闭某个 *_enabled）。
+rate_limit_enabled: false               # 限流总开关
+rate_limit_dry_run: true                # 观察模式：只打点不拒绝
+rate_limit_fail_open: true              # Redis 故障时放行（false = 故障即拒绝）
+rate_limit_redis_timeout_ms: 300        # 单次限流脚本超时（毫秒），须远小于接口超时
+
+# ---- A 类：对话接口（/api/agent/chat、/api/conversations/chat）----
+rate_limit_api_chat_enabled: true
+rate_limit_api_chat_rate: 0.1667        # 单用户速率：每秒补充的令牌数（10 次/分钟）
+rate_limit_api_chat_burst: 5            # 单用户突发容量
+rate_limit_api_chat_concurrent: 2       # 单用户同时进行的对话流数
+rate_limit_api_chat_global_rate: 100    # 接口全局速率（保护 LLM 网关）
+rate_limit_api_chat_global_burst: 50
+rate_limit_global_concurrent: 200       # 全站同时进行的对话流数
+
+# ---- B 类：文件清洗与分块（/api/file/process）----
+rate_limit_file_process_enabled: true
+rate_limit_file_process_rate: 0.5       # 30 次/分钟
+rate_limit_file_process_burst: 10
+
+# ---- F 类：登录防爆破（/api/auth/login，按客户端 IP）----
+rate_limit_auth_login_enabled: true
+rate_limit_auth_login_rate: 0.0833      # 5 次/分钟
+rate_limit_auth_login_burst: 2
+
+# ---- L2 成本预算：按用户 / 日的 token 配额 ----
+rate_limit_default_tier: free           # 用户档位：free | pro
+rate_limit_daily_token_free: 100000
+rate_limit_daily_token_pro: 1000000
+rate_limit_budget_mode: warn            # 超额策略：warn（只告警）| reject（拒绝）| downgrade（降级到轻量模型）
+rate_limit_downgrade_model: qwen-turbo
+
 # ------------------------------------------------------------
 # B. Redis 连接拓扑（仅启动期生效，改动需重启）
 # ------------------------------------------------------------

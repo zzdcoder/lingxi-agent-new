@@ -153,6 +153,31 @@ HOT_RELOADABLE_FIELDS: frozenset[str] = frozenset({
     "child_chunk_size",
     "child_chunk_overlap",
     "file_default_separators",
+
+    # ---- 限流与成本预算（core/rate_limit.py 每次请求按次读取；阈值调整即时生效，
+    #      可作限流的秒级回滚手段。Redis 连接参数仍在 BOOTSTRAP_ONLY_FIELDS）----
+    "rate_limit_enabled",
+    "rate_limit_dry_run",
+    "rate_limit_fail_open",
+    "rate_limit_redis_timeout_ms",
+    "rate_limit_api_chat_enabled",
+    "rate_limit_api_chat_rate",
+    "rate_limit_api_chat_burst",
+    "rate_limit_api_chat_concurrent",
+    "rate_limit_api_chat_global_rate",
+    "rate_limit_api_chat_global_burst",
+    "rate_limit_global_concurrent",
+    "rate_limit_file_process_enabled",
+    "rate_limit_file_process_rate",
+    "rate_limit_file_process_burst",
+    "rate_limit_auth_login_enabled",
+    "rate_limit_auth_login_rate",
+    "rate_limit_auth_login_burst",
+    "rate_limit_default_tier",
+    "rate_limit_daily_token_free",
+    "rate_limit_daily_token_pro",
+    "rate_limit_budget_mode",
+    "rate_limit_downgrade_model",
 })
 
 # 仅启动期生效（bootstrap 覆盖一次；运行时热更**不**再改）：连接类字段读取点在
@@ -285,6 +310,30 @@ class NacosOverrides(BaseModel):
     child_chunk_size: Optional[int] = None
     child_chunk_overlap: Optional[int] = None
     file_default_separators: Optional[str] = None
+
+    # ---- 限流与成本预算（阈值均为非敏感参数）----
+    rate_limit_enabled: Optional[bool] = None
+    rate_limit_dry_run: Optional[bool] = None
+    rate_limit_fail_open: Optional[bool] = None
+    rate_limit_redis_timeout_ms: Optional[int] = None
+    rate_limit_api_chat_enabled: Optional[bool] = None
+    rate_limit_api_chat_rate: Optional[float] = None
+    rate_limit_api_chat_burst: Optional[int] = None
+    rate_limit_api_chat_concurrent: Optional[int] = None
+    rate_limit_api_chat_global_rate: Optional[float] = None
+    rate_limit_api_chat_global_burst: Optional[int] = None
+    rate_limit_global_concurrent: Optional[int] = None
+    rate_limit_file_process_enabled: Optional[bool] = None
+    rate_limit_file_process_rate: Optional[float] = None
+    rate_limit_file_process_burst: Optional[int] = None
+    rate_limit_auth_login_enabled: Optional[bool] = None
+    rate_limit_auth_login_rate: Optional[float] = None
+    rate_limit_auth_login_burst: Optional[int] = None
+    rate_limit_default_tier: Optional[str] = None
+    rate_limit_daily_token_free: Optional[int] = None
+    rate_limit_daily_token_pro: Optional[int] = None
+    rate_limit_budget_mode: Optional[str] = None
+    rate_limit_downgrade_model: Optional[str] = None
 
     # ---- Redis 连接拓扑（仅 bootstrap 生效；⚠️ 口令永不下发，见 BOOTSTRAP_ONLY_FIELDS）----
     redis_enabled: Optional[bool] = None

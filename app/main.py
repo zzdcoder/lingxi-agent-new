@@ -83,19 +83,6 @@ try:
 except Exception as e:  # 观测自身异常不得阻塞启动
     print(f"[观测] 初始化失败（降级为无观测模式）: {e}")
 
-# 配置 ChromaDB 日志级别
-logging.getLogger("chromadb").setLevel(logging.INFO)
-
-# 服务端口配置（集中管理，避免冲突）
-CHROMA_PORT = int(os.getenv("CHROMA_PORT", "8878"))  # ChromaDB 端口
-
-
-def _check_port_available(port: int) -> bool:
-    """检测端口是否可用"""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(1)
-        return sock.connect_ex(("127.0.0.1", port)) != 0
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用生命周期管理：启动时建表并初始化内置元数据"""

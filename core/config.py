@@ -484,6 +484,42 @@ class Settings(BaseSettings):
     redis_sentinel_nodes: str = "127.0.0.1:26379"  # Sentinel 节点列表，多个用逗号分隔
     redis_max_connections: int = 50                # 连接池上限
 
+    # ============================================================
+    # 限流与成本预算（docs/rate_limiting_design.md §15）
+    # ============================================================
+    # 计数全部落 Redis（8 个 worker 共享），本组只放阈值。除总开关外的字段均在
+    # 请求路径上按次读取，可由 Nacos 热更。rate 单位统一为「每秒补充令牌数」。
+    rate_limit_enabled: bool = False               # 限流总开关（False = 完全不限流，行为同改造前）
+    rate_limit_dry_run: bool = True                # 观察模式：只打点不拒绝（灰度期校准阈值）
+    rate_limit_fail_open: bool = True              # Redis 故障时放行；False = 故障即拒绝
+    rate_limit_redis_timeout_ms: int = 300         # 单次限流脚本超时（毫秒），须远小于接口超时
+
+    # ---- A 类：对话接口（用户级速率 + 并发流，另有接口级全局限速）----
+    rate_limit_api_chat_enabled: bool = True
+    rate_limit_api_chat_rate: float = 0.1667       # 10 r/min
+    rate_limit_api_chat_burst: int = 5
+    rate_limit_api_chat_concurrent: int = 2        # 单用户同时进行的对话流数
+    rate_limit_api_chat_global_rate: float = 100.0 # 接口全局速率，保护 LLM 网关
+    rate_limit_api_chat_global_burst: int = 50
+    rate_limit_global_concurrent: int = 200        # 全站同时进行的对话流数
+
+    # ---- B 类：文件清洗与分块 ----
+    rate_limit_file_process_enabled: bool = True
+    rate_limit_file_process_rate: float = 0.5      # 30 r/min
+    rate_limit_file_process_burst: int = 10
+
+    # ---- F 类：登录防爆破（按客户端 IP）----
+    rate_limit_auth_login_enabled: bool = True
+    rate_limit_auth_login_rate: float = 0.0833     # 5 r/min
+    rate_limit_auth_login_burst: int = 2
+
+    # ---- L2 成本预算：按用户 / 日的 token 配额 ----
+    rate_limit_default_tier: str = "free"          # 用户档位：free | pro（暂未落 users 表，统一取默认档）
+    rate_limit_daily_token_free: int = 100_000
+    rate_limit_daily_token_pro: int = 1_000_000
+    rate_limit_budget_mode: str = "warn"           # 超额策略：warn | reject | downgrade
+    rate_limit_downgrade_model: str = "qwen-turbo" # downgrade 策略下切换到的轻量模型
+
     @property
     def redis_sentinel_node_list(self) -> list[tuple[str, int]]:
         """将逗号分隔的 Sentinel 节点串解析为 [(host, port), ...]（跳过非法项）。"""

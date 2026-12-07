@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core import get_db, settings
 from core.exceptions import FileProcessingException
+from core.rate_limit import SCOPE_FILE_PROCESS, rate_limit
 from models import User
 from models.document_model import (
     VECTOR_FAILED,
@@ -186,7 +187,8 @@ async def _persist_segments(db: AsyncSession, doc_id: str | None, chunks: list) 
 async def process_file(
     input_data: FileDDLAndSplitInput,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    _rate_limited: None = Depends(rate_limit(SCOPE_FILE_PROCESS)),
 ):
     """
     预览文件清洗和分块结果

@@ -13,6 +13,7 @@ from sqlalchemy import select
 from core.database import get_db
 from core.config import settings
 from core.exceptions import BusinessException
+from core.rate_limit import SCOPE_AUTH_LOGIN, rate_limit
 from models.user_model import User
 from models.user_schema import UserRegister, UserLogin, Token, UserOut, CaptchaResponse
 from utils.auth import hash_password, verify_password, create_access_token, get_current_user
@@ -58,7 +59,11 @@ async def register(request: UserRegister, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/login", summary="用户登录")
-async def login(request: UserLogin, db: AsyncSession = Depends(get_db)):
+async def login(
+    request: UserLogin,
+    db: AsyncSession = Depends(get_db),
+    _rate_limited: None = Depends(rate_limit(SCOPE_AUTH_LOGIN, dim="ip")),
+):
     """用户登录：校验验证码、查询用户、验证密码、生成 JWT"""
     if not verify_captcha(request.captcha_id, request.captcha_text):
         raise BusinessException("验证码错误或已过期", code=400)

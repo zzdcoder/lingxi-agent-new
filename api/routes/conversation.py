@@ -12,6 +12,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.database import get_db
 from core.exceptions import ConversationException
+from core.rate_limit import (
+    SCOPE_CHAT,
+    admit_chat,
+    bind_budget,
+    rate_limit,
+    record_estimated_tokens,
+    streamed_text_chars,
+)
 from models.conversation_schema import (
     ConversationCreate,
     ConversationOut,
@@ -204,19 +212,23 @@ async def list_messages(
 async def chat(
     chat_request: ChatRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    _rate_limited: None = Depends(rate_limit(SCOPE_CHAT))
 ):
     """
     流式对话接口
     
     发送消息并接收流式响应（SSE）
     支持普通对话和 RAG 知识检索对话
+    限流：令牌桶（依赖）→ 并发槽 → 成本预算，超限返回 429
     
     :param chat_request: 对话请求
     :param db: 数据库会话
     :param current_user_id: 当前用户ID
     :return: SSE 流式响应
     """
+    # 限流准入必须在下面的 try 之外：429 不能被包装成会话异常
+    slot, downgrade_model = await admit_chat(str(current_user.id))
     try:
         logger.info(
             f"开始流式对话: conversation_id={chat_request.conversation_id}, "
@@ -234,7 +246,7 @@ async def chat(
                 async for chunk in service.chat_with_rag(
                     conversation_id=chat_request.conversation_id,
                     messages=chat_request.messages,
-                    model=chat_request.model,
+                    model=downgrade_model or chat_request.model,
                     login_username=current_user.username
                 ):
                     yield chunk
@@ -250,9 +262,24 @@ async def chat(
                     model=chat_request.model
                 ):
                     yield chunk
-        
+
+        async def metered(frames):
+            """转发 SSE 帧并在流结束时收尾：估算 token 记入日预算、释放并发槽。
+
+            本接口的模型实例未挂用量回调，按输出字符数 × 0.6 估算（标记 estimated）。
+            """
+            text_chars = 0
+            try:
+                async for frame in frames:
+                    text_chars += streamed_text_chars(frame)
+                    yield frame
+            finally:
+                bind_budget(str(current_user.id))
+                await record_estimated_tokens(text_chars)
+                await slot.release()
+
         return StreamingResponse(
-            event_generator(),
+            metered(event_generator()),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",

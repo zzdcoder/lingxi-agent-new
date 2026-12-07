@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.database import get_db
 from core.exceptions import ConversationException
+from core.rate_limit import SCOPE_CHAT, admit_chat, bind_budget, rate_limit
 from models.agent_schema import AgentChatRequest, ClarifyAnswerIn
 from models.approval_model import ApprovalRequest
 from models.user_model import User
@@ -159,12 +160,14 @@ async def agent_chat(
     chat_request: AgentChatRequest,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    _rate_limited: None = Depends(rate_limit(SCOPE_CHAT)),
 ):
     """
     智能对话接口（SSE 流式）
 
     内部执行：意图识别 → 按意图路由（知识库 / 聊天 / 任务执行）→ 收尾（finalize）。
     写操作（update/delete）命中时进入人工审批流程（审批单 + SSE 状态事件）。
+    限流：令牌桶（依赖）→ 并发槽 → 成本预算，全部在流开始前判定，超限返回 429。
 
     :param chat_request: 智能对话请求
     :param db: 数据库会话
@@ -187,6 +190,9 @@ async def agent_chat(
         f"user={current_user.username}, trace_id={trace_id}"
     )
 
+    # 限流准入（并发槽 + 成本预算）：被拒直接抛 429，流尚未开始
+    slot, downgrade_model = await admit_chat(str(current_user.id))
+
     graph = get_graph()
 
     # SSE 事件队列（**有界**：慢客户端不会把服务端内存拖垮，见 agent/streaming.py）
@@ -197,7 +203,8 @@ async def agent_chat(
         "conversation_id": chat_request.conversation_id,
         "username": current_user.username,
         "user_id": str(current_user.id),
-        "model": chat_request.model,
+        # 日预算用尽且策略为 downgrade 时切换到轻量模型
+        "model": downgrade_model or chat_request.model,
         "tool_calls": [],
         "tool_results": [],
     }
@@ -235,6 +242,8 @@ async def agent_chat(
         4. 结束推送 sentinel。
         """
         pending_id = None
+        # 图在本任务里执行，LLM 用量须显式绑定到发起用户才能计入其日预算
+        bind_budget(str(current_user.id))
         try:
             # §31：根 span **只包「图执行 + 中断落库」这一段**，**不包**下面的人类等待。
             # 审批等待上限 7200s，若把 span 包到 wait_for_final 之后会产生
@@ -305,6 +314,9 @@ async def agent_chat(
                 await task
             except asyncio.CancelledError:
                 pass
+            finally:
+                # 并发槽随流真正结束而释放（含客户端断流）
+                await slot.release()
 
     return StreamingResponse(
         event_generator(),
