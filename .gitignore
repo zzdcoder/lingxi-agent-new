@@ -78,4 +78,4 @@ dist/
 
 # Windows 保留设备名（根目录误生成的 nul 文件，无法直接删除）
 nul
-/.workbuddy/
+.workbuddy/

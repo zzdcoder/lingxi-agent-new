@@ -554,28 +554,75 @@ async def record_estimated_tokens(text_chars: int) -> None:
     await add_tokens(int(text_chars * _CHARS_PER_TOKEN), estimated=True)
 
 
-class UsageAccountingHandler(AsyncCallbackHandler):
-    """挂到模型实例上的回调：每次 LLM 调用结束，把 token 用量记入发起用户的日预算。"""
+def _total_tokens(usage: Any) -> int:
+    return int((usage or {}).get("total_tokens") or 0)
 
-    # 只关心 LLM 结束事件，其余事件在回调管理器里被直接跳过
+
+def _generations(response: Any) -> list[Any]:
+    """展开 on_llm_end 收到的结果，取出其中的生成项（兼容 generations 嵌套分组的结构）。"""
+    flat: list[Any] = []
+    for group in getattr(response, "generations", None) or []:
+        flat.extend(group if isinstance(group, (list, tuple)) else [group])
+    return flat
+
+
+class UsageAccountingHandler(AsyncCallbackHandler):
+    """
+    挂到模型实例上的回调：每次 LLM 调用结束，把 token 用量记入发起用户的日预算。
+
+    流式调用结束时 on_llm_end 收到的生成结果是空的（正文与用量都不在其中），
+    因此用量必须在 on_llm_new_token 中逐块收集，按 run_id 隔离并发中的多路调用：
+      1. 网关返回用量块（get_chat_model 默认下发 stream_usage）→ 记精确值；
+      2. 未返回 → 按输出字数估算，并打点标记以便评估偏差（不含输入与思考过程，偏少）。
+    """
+
+    # 只关心 LLM 的 token 事件与结束事件，其余事件在回调管理器里被直接跳过
     ignore_chain = True
     ignore_agent = True
     ignore_tool = True
     ignore_retriever = True
 
-    async def on_llm_end(self, response: Any, **kwargs: Any) -> None:
-        tokens = 0
+    # 进行中调用的缓存上限：流被中途取消时结束事件可能不触发，防止无限增长
+    _MAX_TRACKED_RUNS = 10_000
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._runs: dict[Any, dict[str, Any]] = {}
+
+    async def on_llm_new_token(
+        self, token: str, *, chunk: Any = None, run_id: Any = None, **kwargs: Any
+    ) -> None:
+        if chunk is None or run_id is None:
+            return
+        if len(self._runs) >= self._MAX_TRACKED_RUNS:
+            del self._runs[next(iter(self._runs))]
+        run = self._runs.setdefault(run_id, {"chars": 0, "usage": None})
+        run["chars"] += len(chunk.text or "")
+        usage = getattr(chunk.message, "usage_metadata", None)
+        if usage:
+            run["usage"] = usage
+
+    async def on_llm_end(self, response: Any, *, run_id: Any = None, **kwargs: Any) -> None:
+        run = self._runs.pop(run_id, None)
+        tokens = _total_tokens(run["usage"]) if run else 0
         estimated = False
-        for generation in response.flatten():
-            usage = getattr(getattr(generation, "message", None), "usage_metadata", None)
-            total = (usage or {}).get("total_tokens")
-            if total:
-                tokens += int(total)
-            else:
-                # 流式响应未带 usage 时按字符数估算，并打点标记以便评估偏差
-                tokens += int(len(getattr(generation, "text", "") or "") * _CHARS_PER_TOKEN)
+        if not tokens:
+            # 非流式调用：用量或正文直接挂在生成结果上
+            generations = _generations(response)
+            tokens = sum(
+                _total_tokens(getattr(getattr(generation, "message", None), "usage_metadata", None))
+                for generation in generations
+            )
+            chars = (run["chars"] if run else 0) or sum(
+                len(getattr(generation, "text", "") or "") for generation in generations
+            )
+            if not tokens and chars:
                 estimated = True
+                tokens = int(chars * _CHARS_PER_TOKEN)
         await add_tokens(tokens, estimated=estimated)
+
+    async def on_llm_error(self, error: BaseException, *, run_id: Any = None, **kwargs: Any) -> None:
+        self._runs.pop(run_id, None)
 
 
 usage_handler = UsageAccountingHandler()

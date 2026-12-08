@@ -91,8 +91,8 @@ agent_push_final_response: true         # finalize 节点 SSE 兜底补推
 
 # ---- 任务迭代预算与循环防护 ----
 agent_model_call_limit_enabled: true    # LLM 调用预算总开关
-agent_model_call_thread_limit: 20       # 同一任务累计 LLM 调用上限（主闸门）
-agent_model_call_run_limit: 12          # 单次 invoke 内 LLM 调用上限（辅助闸门）
+agent_model_call_thread_limit: 12      # 同一任务累计 LLM 调用上限（主闸门）
+agent_model_call_run_limit: 10          # 单次 invoke 内 LLM 调用上限（辅助闸门）
 agent_repeat_call_guard_enabled: true   # 同参重复调用守卫总开关
 agent_repeat_call_max: 3                # 同 tool+args 累计出现 N 次即强制收尾
 
@@ -123,8 +123,8 @@ file_default_separators: "\n\n,\n"       # 默认分隔符
 # 上线节奏：rate_limit_enabled=true + rate_limit_dry_run=true 观察一到两周，
 # 按观察数据校准阈值后，再把 rate_limit_dry_run 改为 false 正式拒绝。
 # 紧急回滚：把 rate_limit_enabled 改为 false（或单独关闭某个 *_enabled）。
-rate_limit_enabled: false               # 限流总开关
-rate_limit_dry_run: true                # 观察模式：只打点不拒绝
+rate_limit_enabled: true               # 限流总开关
+rate_limit_dry_run: false                # 观察模式：只打点不拒绝
 rate_limit_fail_open: true              # Redis 故障时放行（false = 故障即拒绝）
 rate_limit_redis_timeout_ms: 300        # 单次限流脚本超时（毫秒），须远小于接口超时
 
@@ -132,7 +132,7 @@ rate_limit_redis_timeout_ms: 300        # 单次限流脚本超时（毫秒）�
 rate_limit_api_chat_enabled: true
 rate_limit_api_chat_rate: 0.1667        # 单用户速率：每秒补充的令牌数（10 次/分钟）
 rate_limit_api_chat_burst: 5            # 单用户突发容量
-rate_limit_api_chat_concurrent: 2       # 单用户同时进行的对话流数
+rate_limit_api_chat_concurrent: 4       # 单用户同时进行的对话流数
 rate_limit_api_chat_global_rate: 100    # 接口全局速率（保护 LLM 网关）
 rate_limit_api_chat_global_burst: 50
 rate_limit_global_concurrent: 200       # 全站同时进行的对话流数
@@ -149,9 +149,9 @@ rate_limit_auth_login_burst: 2
 
 # ---- L2 成本预算：按用户 / 日的 token 配额 ----
 rate_limit_default_tier: free           # 用户档位：free | pro
-rate_limit_daily_token_free: 100000
-rate_limit_daily_token_pro: 1000000
-rate_limit_budget_mode: warn            # 超额策略：warn（只告警）| reject（拒绝）| downgrade（降级到轻量模型）
+rate_limit_daily_token_free: 1000
+rate_limit_daily_token_pro:  100000000
+rate_limit_budget_mode: reject            # 超额策略：warn（只告警）| reject（拒绝）| downgrade（降级到轻量模型）
 rate_limit_downgrade_model: qwen-turbo
 
 # ------------------------------------------------------------

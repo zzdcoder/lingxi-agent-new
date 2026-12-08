@@ -187,7 +187,7 @@ def _build_intent_llm(model: str):
     kwargs = {
         "model": model,
         "openai_api_key": settings.api_key,
-        "openai_api_base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "openai_api_base": settings.llm_base_url,
         "temperature": 0,
         "timeout": settings.intent_llm_timeout_seconds,
         "max_retries": 1,

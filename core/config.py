@@ -235,7 +235,7 @@ class Settings(BaseSettings):
     # LLM 思考过程与任务流式输出（设计文档 §21）
     # ============================================================
     # 统一 LLM 服务地址（收敛此前散落在 11 处 ChatOpenAI 实例化里的硬编码字面量）
-    llm_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    llm_base_url: str = "https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1"
 
     # §37 文档摘要：知识库管理台「生成摘要」用的模型。
     # 与对话默认模型（qwen-turbo）分开配置：摘要是一次性内部产物，
@@ -255,7 +255,7 @@ class Settings(BaseSettings):
     # 支持思考过程的模型前缀白名单（逗号分隔，前缀匹配）。
     # 只放白名单是刻意的：非思考模型传 enable_thinking 可能直接报错，
     # 宁可不传（退回改造前行为），也不要为少数模型破坏多数请求。
-    agent_reasoning_models: str = "qwen3,qwen-plus,qwen-max,deepseek-r1,glm-4.5"
+    agent_reasoning_models: str = "qwen3,qwen-plus,qwen-max,deepseek-r1,glm-4.5,"
     agent_reasoning_max_chars: int = 20000         # 单轮思考过程推送上限（防超长思考刷屏/撑爆前端）
 
     # 任务分支流式输出（task_node 由 ainvoke 改为 astream）

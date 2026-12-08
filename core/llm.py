@@ -153,6 +153,10 @@ def get_chat_model(
 
     # 成本预算：每次 LLM 调用结束后把 token 用量记入发起用户的日配额。
     # 回调按调用时的上下文识别用户，模型实例即使被缓存也不会把用量记错人。
+    # 流式输出默认请求用量块（stream_options.include_usage）：否则调用结束时拿不到
+    # 精确用量，只能按正文字数估算（不含输入与思考过程，明显偏少）。
+    # 调用方显式传入 stream_usage 时以调用方为准（下方 params.update 覆盖）。
+    params["stream_usage"] = True
     params["callbacks"] = [*(kwargs.pop("callbacks", None) or []), usage_handler]
     params.update(kwargs)
     return ThinkingChatOpenAI(**params)
