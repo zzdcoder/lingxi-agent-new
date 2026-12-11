@@ -12,7 +12,7 @@ from typing import Any, Optional
 from langchain_core.runnables import RunnableConfig
 
 from core.config import settings
-from prompt.prompt_storage import format_intents_for_prompt
+from prompt.prompt_storage import IMAGE_PROMPT_NOTE, format_intents_for_prompt
 from agent.knowledge_service import KnowledgeService, build_sources
 from agent.stream_emitter import extract_reasoning, extract_text
 from agent.streaming import put_content, put_sources, put_thinking, get_sse_queue
@@ -79,6 +79,25 @@ async def knowledge_node(
     try:
         ks = KnowledgeService(db_session=db)
 
+        # §42/§43：带图消息先做图片转文字，检索文本 = 用户文字 + 图片提取文字。
+        # 提取结果写入 configurable 供任务分支复用（多意图串行时不重复调用模型）。
+        cfg = (config or {}).get("configurable") or {}
+        images = cfg.get("image_attachments") or []
+        image_caption = cfg.get("image_caption") or ""
+        if images and not image_caption:
+            from agent.multimodal import describe_images
+            from agent.streaming import put_status
+
+            await put_status(queue, "正在理解图片…")
+            image_caption = await describe_images(images, user_input, model)
+            cfg["image_caption"] = image_caption
+            metrics.incr("agent.knowledge.image_caption")
+        retrieval_query = user_input
+        if images:
+            from agent.multimodal import build_retrieval_query
+
+            retrieval_query = build_retrieval_query(user_input, image_caption)
+
         # 1. query 双向量（稠密 + 稀疏）
         #    §18.5：优先复用入口节点预计算、经 `configurable` 传下来的向量，
         #    避免同一请求重复调用 embedding API。缺失时（审批恢复路径重建了
@@ -89,9 +108,12 @@ async def knowledge_node(
         cfg = (config or {}).get("configurable") or {}
         query_embedding = cfg.get("query_embedding")
         query_sparse = cfg.get("query_sparse")
+        if images and retrieval_query != user_input:
+            # 入口预计算的向量基于用户文字，带图时必须按检索文本重算
+            query_embedding = query_sparse = None
         if query_embedding is None or query_sparse is None:
             query_embedding, query_sparse = await ks.compute_embedding_with_sparse(
-                user_input
+                retrieval_query
             )
 
         # 2. 语义缓存检查（§18.2：先过意图准入，再查缓存）
@@ -140,7 +162,7 @@ async def knowledge_node(
 
         # 3. 混合检索 + 格式化上下文
         docs, context_text = await ks.retrieve(
-            user_input, username, query_embedding,
+            retrieval_query, username, query_embedding,
             sparse=query_sparse, k=RETRIEVE_TOP_K,
         )
         logger.info(
@@ -167,17 +189,35 @@ async def knowledge_node(
         # `rag_answer=None` + error，前端看到的是「处理失败」而不是答案。
         # 多意图串行（§27）时这里是 ["knowledge_base","task"]，模型据此
         # 只输出知识内容、不越界声明「无法处理任务」（由任务分支负责）。
+        # §42：生成时带上原图（模型要看细节），检索用的是提取文字
         inputs = {
             "input": user_input,
             "context": context_text,
             "history": history,
             "intents": format_intents_for_prompt(state.get("intents")),
+            "image_note": IMAGE_PROMPT_NOTE if images else "",
         }
 
         buffer: list = []
 
         async def _consume_stream() -> None:
-            async for chunk in chain.astream(inputs):
+            if images:
+                from langchain_core.messages import HumanMessage
+
+                from agent.multimodal import build_user_content
+
+                # 关键：内容块列表**不能**经过 ChatPromptTemplate 的字符串占位符
+                # （`("human", "{input}")` 会把它 str() 成 Python repr 文本，模型
+                # 收到的是夹着整段 Base64 的字符串，看不到 image_url 块）。
+                # 因此先用模板格式化出消息列表，再把占位的那条用户消息替换掉。
+                prompt_messages = (await chain.first.ainvoke(inputs)).to_messages()
+                prompt_messages[-1] = HumanMessage(
+                    content=build_user_content(user_input, images)
+                )
+                stream = chain.last.astream(prompt_messages)
+            else:
+                stream = chain.astream(inputs)
+            async for chunk in stream:
                 # §21.2：思考过程走独立事件（前端分区域渲染），不混进正文
                 reasoning = extract_reasoning(chunk)
                 if reasoning:
@@ -226,7 +266,11 @@ async def knowledge_node(
         # 6. 回答落库 + 写语义缓存（best-effort）
         #    仅在确有产出时落库/写缓存：避免把空串写进会话历史与语义缓存。
         if full_response:
-            await ks.save_answer(conversation_id, user_input, full_response, sources=sources)
+            await ks.save_answer(
+                conversation_id, user_input, full_response,
+                sources=sources,
+                attachment_ids=list(cfg.get("attachment_ids") or []),
+            )
             # §18.2：写入同样受意图准入约束——被 DENY 的意图不产出缓存条目，
             # 避免往集合里塞入永远命不中的脏数据。
             if query_embedding and _cache_allowed(state):

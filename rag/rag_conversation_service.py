@@ -652,6 +652,7 @@ class RAGConversationService:
         user_input: str,
         answer: str,
         sources: Optional[List[dict]] = None,
+        attachment_ids: Optional[List[str]] = None,
     ) -> None:
         """
         Agent 图节点复用：将用户输入与回答写入会话历史并提交事务。
@@ -669,7 +670,12 @@ class RAGConversationService:
             session=self.db,
             conversation_id=conversation_id,
         )
-        await mysql_history.add_message(HumanMessage(content=user_input))
+        # §42：附件 ID 写入 HumanMessage.additional_kwargs，原图不落库。
+        # 纯图片消息 user_input 为空，历史回放时仍能显示缩略图。
+        human_kwargs = {"attachment_ids": list(attachment_ids)} if attachment_ids else {}
+        await mysql_history.add_message(
+            HumanMessage(content=user_input, additional_kwargs=human_kwargs)
+        )
         await mysql_history.add_message(
             AIMessage(
                 content=answer,
@@ -992,6 +998,8 @@ class RAGConversationService:
                 "history": compressed_history,
                 # 系统提示词的 `{intents}` 占位符必须显式填充
                 "intents": format_intents_for_prompt(intents or ["knowledge_base"]),
+                # §42：无图时为空串，不影响既有行为
+                "image_note": "",
             }
             
             # 使用 astream 获取流式响应

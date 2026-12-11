@@ -485,11 +485,31 @@ class Settings(BaseSettings):
     redis_max_connections: int = 50                # 连接池上限
 
     # ============================================================
+    # ============================================================
+    # 多模态图片输入（设计文档 §42 / §43）
+    # ============================================================
+    # 图片统一走「模型网关 OpenAI 兼容的 image_url」形态，不经视觉专用 SDK。
+    # 原图只在单次模型调用的内存中存在，不进 state / 检查点 / 历史表 / 日志。
+    image_enabled: bool = True                  # 图片输入总开关，默认关闭
+    image_allowed_types: str = "image/jpeg,image/png,image/webp"  # 允许的图片 MIME 类型
+    image_max_size_mb: int = 20                  # 单张原图大小上限（压缩前）
+    image_max_count: int = 4                     # 单条消息最多附几张图
+    image_normalize_max_side: int = 2048         # 长边上限（像素），超出等比缩小
+    image_jpeg_quality: int = 85                 # JPEG 输出质量
+    image_fetch_timeout_seconds: int = 15        # 读取原图超时（秒）
+    image_caption_enabled: bool = True           # 知识库 / 任务分支是否先做图片转文字
+    image_caption_model: str = ""                # 转文字模型，空 = 复用当前对话模型
+    image_caption_max_chars: int = 600           # 单张图的文字提取长度上限
+    image_caption_timeout_seconds: int = 8       # 图片转文字超时（秒）
+    # 带图任务内层不挂 checkpointer（见 task_node），写操作无法走持久化中断审批，
+    # 因此由同步确认中间件依据本轮用户文字决定是否允许执行。
+    image_task_sync_write_confirm: bool = True   # 带图任务写操作是否需要同步确认
+
     # 限流与成本预算（docs/rate_limiting_design.md §15）
     # ============================================================
     # 计数全部落 Redis（8 个 worker 共享），本组只放阈值。除总开关外的字段均在
     # 请求路径上按次读取，可由 Nacos 热更。rate 单位统一为「每秒补充令牌数」。
-    rate_limit_enabled: bool = False               # 限流总开关（False = 完全不限流，行为同改造前）
+    rate_limit_enabled: bool = True               # 限流总开关（False = 完全不限流，行为同改造前）
     rate_limit_dry_run: bool = True                # 观察模式：只打点不拒绝（灰度期校准阈值）
     rate_limit_fail_open: bool = True              # Redis 故障时放行；False = 故障即拒绝
     rate_limit_redis_timeout_ms: int = 300         # 单次限流脚本超时（毫秒），须远小于接口超时

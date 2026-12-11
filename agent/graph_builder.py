@@ -108,6 +108,35 @@ async def intent_router_node(
     user_input = state["messages"][-1].content
     model = state.get("model", "qwen-turbo")
 
+    # ---- §42：带图消息的前置规则 ----
+    # 意图识别以用户文字为依据，和纯文本消息走同一套流程，不单独做图片意图识别。
+    # 图片只经 configurable 传递，不进检查点（§42）。
+    configurable = (config or {}).get("configurable", {}) if config else {}
+    has_image = bool(configurable.get("has_image"))
+    if has_image:
+        policy, ttl = "deny", 0
+        # 纯图片（无文字）：直接走知识库检索，不调用意图分类
+        if not user_input.strip() and settings.image_enabled:
+            await _prefetch_query_vectors(user_input, config)
+            return {
+                "intents": ["knowledge_base"],
+                "cache_policy": "deny",
+                "cache_ttl_seconds": 0,
+                "suggested_response": "",
+                "rag_answer": None,
+                "agent_response": None,
+                "final_response": None,
+                "task_error": None,
+                "tool_calls": [],
+                "tool_results": [],
+            }
+
+    def _cache(intents: list[str]) -> dict:
+        """带图消息一律禁用答案缓存（§42），其余沿用既有判定。"""
+        if has_image:
+            return {"cache_policy": "deny", "cache_ttl_seconds": 0}
+        return _cache_fields(intents)
+
     # §17.2 跨轮状态隔离：本节点是图入口，**每轮必执行**，因此由它无条件覆盖写入
     # 「本轮计划执行的分支」标记。
     #
@@ -134,7 +163,7 @@ async def intent_router_node(
                 # 斜杠短路由 chat 节点输出回执（chat 写 rag_answer）
                 "executed_branches": ["knowledge"],
                 **_reset_outputs(),
-                **_cache_fields(["chat"]),
+                **_cache(["chat"]),
             }
         if decision.kind != KIND_NONE:
             # 规则层其它命中（寒暄/强信号/追问继承）：直接给确定性意图，省掉 LLM
@@ -152,7 +181,7 @@ async def intent_router_node(
                 "intent_confidence": result.confidence,
                 "executed_branches": _planned_branches(result.intents),
                 **_reset_outputs(),
-                **_cache_fields(result.intents),
+                **_cache(result.intents),
             }
 
     # §18.5：入口预计算 query 双向量（稠密 + 稀疏，一次 API 调用全链路复用）。
@@ -202,7 +231,7 @@ async def intent_router_node(
         "intent_confidence": result.confidence,
         "executed_branches": _planned_branches(result.intents),
         **_reset_outputs(),
-        **_cache_fields(result.intents),
+        **_cache(result.intents),
     }
 
 

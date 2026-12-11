@@ -38,5 +38,15 @@ class UploadedFile(Base):
     cos_url: Mapped[str] = mapped_column(Text, nullable=False)
     # 关联的对话 ID（可选）
     conversation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # 附件所有者（§42：归属校验使用；历史数据为空，按会话归属兜底校验）
+    user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # 图片尺寸（仅图片附件有值）
+    width: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    height: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 文件内容哈希（§42：供内容去重，当前只做索引，查询未使用）
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # 图片压缩质量 / 格式（仅图片附件有值）
+    quality: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    format: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # 上传时间
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)

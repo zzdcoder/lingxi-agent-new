@@ -154,6 +154,20 @@ HOT_RELOADABLE_FIELDS: frozenset[str] = frozenset({
     "child_chunk_overlap",
     "file_default_separators",
 
+    # ---- 多模态图片输入（上传、对话入口与各分支按请求读取）----
+    "image_enabled",
+    "image_allowed_types",
+    "image_max_size_mb",
+    "image_max_count",
+    "image_normalize_max_side",
+    "image_jpeg_quality",
+    "image_fetch_timeout_seconds",
+    "image_caption_enabled",
+    "image_caption_model",
+    "image_caption_max_chars",
+    "image_caption_timeout_seconds",
+    "image_task_sync_write_confirm",
+
     # ---- 限流与成本预算（core/rate_limit.py 每次请求按次读取；阈值调整即时生效，
     #      可作限流的秒级回滚手段。Redis 连接参数仍在 BOOTSTRAP_ONLY_FIELDS）----
     "rate_limit_enabled",
@@ -310,6 +324,20 @@ class NacosOverrides(BaseModel):
     child_chunk_size: Optional[int] = None
     child_chunk_overlap: Optional[int] = None
     file_default_separators: Optional[str] = None
+
+    # ---- 多模态图片输入 ----
+    image_enabled: Optional[bool] = None
+    image_allowed_types: Optional[str] = None
+    image_max_size_mb: Optional[int] = None
+    image_max_count: Optional[int] = None
+    image_normalize_max_side: Optional[int] = None
+    image_jpeg_quality: Optional[int] = None
+    image_fetch_timeout_seconds: Optional[int] = None
+    image_caption_enabled: Optional[bool] = None
+    image_caption_model: Optional[str] = None
+    image_caption_max_chars: Optional[int] = None
+    image_caption_timeout_seconds: Optional[int] = None
+    image_task_sync_write_confirm: Optional[bool] = None
 
     # ---- 限流与成本预算（阈值均为非敏感参数）----
     rate_limit_enabled: Optional[bool] = None

@@ -193,6 +193,25 @@ async def agent_chat(
     # 限流准入（并发槽 + 成本预算）：被拒直接抛 429，流尚未开始
     slot, downgrade_model = await admit_chat(str(current_user.id))
 
+    # §42：带图消息不做模型降级（轻量模型不支持图片时请求会失败）。
+    # 直接判定即可：图片读取是确定的错误，不值得先跑完意图识别再失败。
+    attachment_ids = list(chat_request.attachment_ids or [])
+    image_attachments: list = []
+    if attachment_ids:
+        from agent.multimodal import load_images
+
+        image_attachments = await load_images(
+            db,
+            attachment_ids,
+            chat_request.conversation_id,
+            str(current_user.id),
+        )
+        if downgrade_model:
+            logger.info(
+                f"[Agent] 带图消息跳过模型降级: {downgrade_model} -> {chat_request.model}"
+            )
+            downgrade_model = None
+
     graph = get_graph()
 
     # SSE 事件队列（**有界**：慢客户端不会把服务端内存拖垮，见 agent/streaming.py）
@@ -215,6 +234,10 @@ async def agent_chat(
             "sse_queue": queue,
             "db": db,
             "trace_id": trace_id,
+            # §42：图片只经 configurable 传递，不进 state / 检查点
+            "image_attachments": image_attachments,
+            "has_image": bool(image_attachments),
+            "attachment_ids": attachment_ids,
         },
         # trace 检索维度：trace_id / 会话 / 用户 / 意图齐备，可与本地日志对照
         "recursion_limit": settings.agent_graph_recursion_limit,

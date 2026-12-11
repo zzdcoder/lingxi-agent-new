@@ -118,6 +118,20 @@ child_chunk_size: 350                    # 子块大小（检索单元）
 child_chunk_overlap: 50                  # 子块重叠
 file_default_separators: "\n\n,\n"       # 默认分隔符
 
+# ---- 多模态图片输入（原图 Base64 不进 state / 检查点 / 历史表 / 日志）----
+image_enabled: false                     # 图片输入总开关，默认关闭
+image_allowed_types: "image/jpeg,image/png,image/webp"
+image_max_size_mb: 20                    # 单张原图大小上限（归一化前）
+image_max_count: 4                       # 单条消息最多图片数
+image_normalize_max_side: 2048           # 归一化长边上限（像素）
+image_jpeg_quality: 85                   # 服务端重编码 JPEG 质量
+image_fetch_timeout_seconds: 15          # 从存储读取图片超时
+image_caption_enabled: true              # 知识库 / 任务分支图片转文字
+image_caption_model: ""                  # 空 = 复用当前对话模型
+image_caption_max_chars: 600             # 单张图提取文字上限
+image_caption_timeout_seconds: 8         # 单张图提取超时
+image_task_sync_write_confirm: true      # 带图任务写操作须由本轮用户文字明确确认
+
 # ---- 限流与成本预算（docs/rate_limiting_design.md；阈值调整即时生效）----
 # 计数全部落 Redis，8 个 worker 共享；本组只放阈值，不含任何密钥。
 # 上线节奏：rate_limit_enabled=true + rate_limit_dry_run=true 观察一到两周，

@@ -13,6 +13,10 @@ class AgentChatRequest(BaseModel):
     messages: List[dict] = Field(..., description="消息列表（末条必须为 user）")
     model: str = Field(default="qwen-turbo", description="模型名称")
     stream: bool = Field(default=True, description="是否使用流式响应")
+    attachment_ids: List[str] = Field(
+        default_factory=list,
+        description="本条用户消息关联的图片附件 ID（仅传 ID，原图由服务端读取）",
+    )
 
     @field_validator("messages")
     @classmethod

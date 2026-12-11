@@ -31,6 +31,9 @@ class AttachmentOut(BaseModel):
     size: int
     url: str = Field(..., validation_alias="cos_url")
     created_at: datetime
+    # §42 图片元数据（非图片附件为 None）
+    width: Optional[int] = None
+    height: Optional[int] = None
 
 
 class ParentChunkConfig(BaseModel):

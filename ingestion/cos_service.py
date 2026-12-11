@@ -70,12 +70,31 @@ class FileStorageService:
         """
         original_name = file.filename or "unnamed"
         content_type = file.content_type or mimetypes.guess_type(original_name)[0] or "application/octet-stream"
-        key = self._generate_key(original_name)
-
         try:
             file_bytes = file.file.read()
         finally:
             file.file.close()
+        return self.upload_bytes(file_bytes, original_name, content_type)
+
+    def upload_bytes(
+        self,
+        data: bytes,
+        original_name: str,
+        content_type: str,
+    ) -> dict:
+        """
+        按字节上传（§42：图片归一化后的内容直接写入，不再回读 UploadFile）。
+
+        与 upload_file 共用同一套 COS 优先、本地回退的存储路径。
+        """
+        original_name = original_name or "unnamed"
+        content_type = (
+            content_type
+            or mimetypes.guess_type(original_name)[0]
+            or "application/octet-stream"
+        )
+        key = self._generate_key(original_name)
+        file_bytes = data
 
         # 优先尝试 COS
         if self._cos_enabled:
@@ -201,8 +220,8 @@ class FileStorageService:
                 Key=key,
             )
 
-            # 读取所有内容到内存
-            content = response['Body'].read()
+            # 读取所有内容到内存（StreamBody.read() 只读一块，必须迭代完整流）
+            content = b"".join(response['Body'].get_stream(64 * 1024))
 
             logger.info(f"文件下载到内存成功，大小: {len(content)} bytes")
             return content

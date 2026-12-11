@@ -290,6 +290,7 @@ class KnowledgeService:
         user_input: str,
         answer: str,
         sources: Optional[List[dict]] = None,
+        attachment_ids: Optional[List[str]] = None,
     ) -> None:
         """
         将问答写入会话历史（消息落库）。
@@ -304,7 +305,8 @@ class KnowledgeService:
         """
         try:
             await self.rag.save_messages_public(
-                conversation_id, user_input, answer, sources=sources
+                conversation_id, user_input, answer,
+                sources=sources, attachment_ids=attachment_ids,
             )
         except Exception as e:
             logger.warning(f"消息落库失败（非致命）: {e}")

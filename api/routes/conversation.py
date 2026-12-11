@@ -8,6 +8,7 @@ import logging
 from typing import Optional
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.database import get_db
@@ -27,6 +28,8 @@ from models.conversation_schema import (
     ChatRequest,
 )
 from models.user_model import User
+from models.file_model import UploadedFile
+from models.file_schema import AttachmentOut
 from rag.conversation_service import ConversationService, get_conversation_service
 from rag.rag_conversation_service import RAGConversationService, get_rag_conversation_service
 from utils.auth import get_current_user_id
@@ -179,16 +182,43 @@ async def list_messages(
         
         service = get_conversation_service(db)
         messages = await service.get_messages(conversation_id)
-        
+
+        # 历史消息只持久化附件 ID；读取时一次性补齐展示元数据，不回传图片内容。
+        attachment_ids = {
+            str(attachment_id)
+            for msg in messages
+            for attachment_id in (msg.additional_kwargs or {}).get("attachment_ids", [])
+        }
+        attachments_by_id = {}
+        if attachment_ids:
+            attachment_result = await db.execute(
+                select(UploadedFile).where(UploadedFile.id.in_(attachment_ids))
+            )
+            attachments_by_id = {
+                str(attachment.id): attachment
+                for attachment in attachment_result.scalars()
+            }
+
         # 转换为响应模型
         result = []
         for msg in messages:
+            additional_kwargs = dict(msg.additional_kwargs or {})
+            message_attachments = [
+                attachments_by_id[str(attachment_id)]
+                for attachment_id in additional_kwargs.get("attachment_ids", [])
+                if str(attachment_id) in attachments_by_id
+            ]
+            if message_attachments:
+                additional_kwargs["attachments"] = [
+                    AttachmentOut.model_validate(attachment).model_dump(mode="json")
+                    for attachment in message_attachments
+                ]
             result.append(MessageOut(
                 id=msg.id,
                 conversation_id=msg.conversation_id,
                 message_type=msg.message_type,
                 content=msg.content,
-                additional_kwargs=msg.additional_kwargs,
+                additional_kwargs=additional_kwargs,
                 sequence_number=msg.sequence_number,
                 token_count=msg.token_count,
                 created_at=msg.created_at

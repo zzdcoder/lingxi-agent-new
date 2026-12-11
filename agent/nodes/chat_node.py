@@ -105,12 +105,42 @@ async def chat_node(
         chain = prompt | llm
 
         full_response = ""
+        # §42：带图消息把图片内容块一并交给模型；无图时仍是字符串，行为不变
+        configurable = (config or {}).get("configurable", {}) if config else {}
+        images = configurable.get("image_attachments") or []
+        if images:
+            from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+
+            from agent.multimodal import build_user_content
+            from prompt.prompt_storage import IMAGE_PROMPT_NOTE
+
+            # 关键：内容块列表**不能**经过 ChatPromptTemplate 的字符串占位符。
+            # `("human", "{input}")` 的 str.format 会把 list[str|dict] 转成 Python
+            # repr 文本，模型收到的是夹着整段 Base64 的字符串而非 image_url 块，
+            # 只会回「图像数据不完整」。因此带图时直接组装消息列表交给模型。
+            history_block = [
+                HumanMessage(content=msg.content)
+                if getattr(msg, "type", "") == "human"
+                else AIMessage(content=msg.content)
+                for msg in history_messages[-HISTORY_RECENT_NUM:]
+                if getattr(msg, "type", "") in ("human", "ai")
+            ]
+            stream = llm.astream(
+                [
+                    SystemMessage(content=CHAT_SYSTEM_PROMPT + IMAGE_PROMPT_NOTE),
+                    *history_block,
+                    HumanMessage(content=build_user_content(user_input, images)),
+                ]
+            )
+            metrics.incr("agent.chat.image_input")
+        else:
+            stream = chain.astream({"input": user_input})
         # 阶段 5 加固：流式过程单独兜住连接异常，保留已推送给用户的片段。
         # 此前流式失败会直接落到最外层 except 返回 rag_answer=None，把已经通过 SSE
         # 展示给用户的内容全部丢弃（与 knowledge_node 同类缺陷）。
         stream_error = None
         try:
-            async for chunk in chain.astream({"input": user_input}):
+            async for chunk in stream:
                 # 思考过程：独立事件推给前端，与正文分区域渲染（§21.2）
                 reasoning = extract_reasoning(chunk)
                 if reasoning:
@@ -143,7 +173,12 @@ async def chat_node(
                 session=db, conversation_id=conversation_id
             )
             from langchain_core.messages import HumanMessage, AIMessage
-            await mysql_history.add_message(HumanMessage(content=user_input))
+            # §42：落库保存附件 ID（原图不落库），纯图片消息刷新后仍能显示缩略图
+            attachment_ids = list(configurable.get("attachment_ids") or [])
+            human_kwargs = {"attachment_ids": attachment_ids} if attachment_ids else {}
+            await mysql_history.add_message(
+                HumanMessage(content=user_input, additional_kwargs=human_kwargs)
+            )
             await mysql_history.add_message(
                 AIMessage(
                     content=full_response,
